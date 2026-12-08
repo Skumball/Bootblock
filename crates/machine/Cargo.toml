@@ -1,0 +1,17 @@
+[package]
+name = "machine"
+description = "Fixed A1200 (68030, AGA) machine: memory map, Autoconfig, scheduler"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+snap = { path = "../snap" }
+m68030 = { path = "../m68030" }
+chipset = { path = "../chipset" }
+storage = { path = "../storage" }
+
+[[bin]]
+name = "bootblock-headless"
+path = "src/bin/bootblock-headless.rs"

@@ -1,0 +1,10 @@
+[package]
+name = "chipset"
+description = "A1200 AGA chipset: Alice, Lisa, Paula, CIAs, Gayle"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+snap = { path = "../snap" }
