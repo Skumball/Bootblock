@@ -15,7 +15,8 @@
 //! --shots A-B[/S]  with --screenshot X.png, also save frames A..B (every S-th) as X_A.png ...
 //! --full-frame     screenshots of the whole framebuffer instead (borders and all)
 //! --save-state FILE@N  save a snapshot after frame N
-//! --load-state FILE@N  start from a snapshot saved after frame N (same other options)
+//! --load-state FILE@N  start from a snapshot saved after frame N (same other options);
+//!                  also a snapshot slot from Bootblock (SlotN.snap), with @0
 //! --hd-dir DIR     build a bootable hard disk (DH0) from a host folder
 //! --game DIR     boot straight into a WHDLoad game drawer (bundled WHDLoad 20.0)
 //! --whdload PATH  the WHDLoad to run games with (the file, or a folder with C/WHDLoad);
@@ -390,6 +391,8 @@ fn main() {
     let mut first = 0;
     if let Some((file, n)) = &load_state {
         let data = std::fs::read(file).unwrap_or_else(|e| fail(format!("{file}: {e}")));
+        // A snapshot slot from Bootblock: its state follows a header (see slot_state).
+        let data = slot_state(&data).map_or(data.clone(), <[u8]>::to_vec);
         let refs = Machine::snapshot_refs(&data).and_then(machine::snapref::decode).unwrap_or_else(|e| fail(format!("{file}: {e}")));
         let dict = match &game_dir {
             Some(d) => machine::snapref::rebuild(std::path::Path::new(d), &whdloads, &m.bus.kick, &refs, None).unwrap_or_else(|e| fail(format!("{file}: {e}"))),
@@ -871,4 +874,14 @@ fn shot_png(m: &machine::Machine, view: &machine::view::AutoView, full: bool) ->
         px.extend_from_slice(&m.framebuffer[r * machine::SCREEN_W + x0..r * machine::SCREEN_W + x1]);
     }
     machine::png::encode(&px, w, rows, 1)
+}
+
+/// The machine state in a snapshot slot file from Bootblock: after its header (the
+/// magic, when it was made, and a packed thumbnail). None if `data` isn't one.
+fn slot_state(data: &[u8]) -> Option<&[u8]> {
+    let rest = data.strip_prefix(b"BBSLOT\x02\x1A")?;
+    let when = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?) as usize;
+    let rest = rest.get(2 + when + 4..)?;
+    let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    rest.get(4 + n..)
 }

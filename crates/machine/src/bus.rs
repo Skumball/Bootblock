@@ -36,6 +36,11 @@ pub const Z2_SIZE: usize = 8 * 1024 * 1024;
 /// registers (BPLCON0's planes, scroll, priorities) act further up the pixel pipeline,
 /// so their change reaches the screen later (Disposable Hero ends its title picture
 /// mid-line by switching the planes off just after the last letters of its menu).
+/// Registers that set up the bitplane fetch: pointers, BPLCON0/1, modulos, DDFSTRT/STOP.
+fn bitplane_reg(reg: u32) -> bool {
+    (0x0E0..0x100).contains(&reg) || matches!(reg, 0x092 | 0x094 | 0x100 | 0x102 | 0x108 | 0x10A)
+}
+
 fn copper_write_x(h: u32, reg: u32) -> u32 {
     if (0x180..0x1C0).contains(&reg) {
         (2 * h).saturating_sub(8)
@@ -653,11 +658,23 @@ impl AmigaBus {
         }
         let mut i = 0;
         // Copper writes before each sprite's DMA slot, then before the bitplane fetch.
+        // A bitplane write made after DDFSTRT waits for the line's own handling below
+        // even when it comes before a sprite slot: an early DDFSTRT starts the fetch among
+        // the sprite slots, and the write then changes only the words still to come.
+        // Exile ($18) wraps its scrolling planes' pointers there, mid-fetch; set before
+        // the fetch, those planes landed two words out from the others.
         for n in 0..8 {
             let slot = chipset::display::SPRITE_SLOT_HPOS + 4 * n as u32;
-            while i < events.len() && events[i].0 < slot {
-                self.apply_event(events[i].1, events[i].2);
-                i += 1;
+            let mut j = i;
+            while j < events.len() && events[j].0 < slot {
+                let (h, reg, v) = events[j];
+                let ddfstrt = (self.custom.regs[0x092 >> 1] & 0xFC) as u32;
+                if h >= ddfstrt && bitplane_reg(reg & 0x1FE) {
+                    j += 1;
+                    continue;
+                }
+                self.apply_event(reg, v);
+                events.remove(j);
             }
             self.sprites.dma_sprite(n, line, &mut self.custom.regs, &self.chip, self.custom.dmacon);
         }
@@ -666,6 +683,22 @@ impl AmigaBus {
         while i < events.len() && events[i].0 < ddfstrt {
             self.apply_event(events[i].1, events[i].2);
             i += 1;
+        }
+        // A colour write is shown a little before its position (copper_write_x), so one
+        // made just after DDFSTRT sorts ahead of other writes made just before it. Those
+        // still come before the fetch starts: Bill's Tomato Game points its panel's fifth
+        // plane two clocks before DDFSTRT, after a colour; set after the fetch, the plane
+        // stayed a row behind the others and fringed every outline in the panel.
+        let mut j = i;
+        while j < events.len() {
+            let (h, reg, v) = events[j];
+            let ddfstrt = (self.custom.regs[0x092 >> 1] & 0xFC) as u32;
+            if h < ddfstrt && !(0x180..0x1C0).contains(&(reg & 0x1FE)) {
+                self.apply_event(reg, v);
+                events.remove(j);
+            } else {
+                j += 1;
+            }
         }
         let (dmacon, valid) = (self.custom.dmacon, self.custom.diwhigh_valid);
         if copper_trace_line() == Some(line) {
