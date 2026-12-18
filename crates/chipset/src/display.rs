@@ -388,7 +388,8 @@ fn fetch_plan(line: u32, regs: &[u16; 256], dmacon: u16, diwhigh_valid: bool) ->
     // aligned grid. ($38-$B8 at 4x: 5 units = 20 lores words; James Pond 2's $30-$C8 at
     // 2x: 11 units = 22 words, which its modulo of -4 expects.)
     // Lores at 1x starts on an 8-clock boundary: DDFSTRT's bit 2 is ignored there ($2C
-    // fetches as $28), as hires ignores bits 0-1.
+    // fetches as $28), as hires ignores bits 0-1. (It still moves the picture: see
+    // fetch_units.)
     let ddfstrt = if res == 4 && fetch == 1 { ddfstrt & !7 } else { ddfstrt };
     let units = (ddfstop - ddfstrt).div_ceil(unit) + 1;
     let first = if fetch == 1 { ddfstrt } else { ddfstrt & !(unit - 1) };
@@ -461,21 +462,27 @@ fn fetch_units(line: u32, regs: &mut [u16; 256], chip: &[u8], dmacon: u16, diwhi
         regs[(hi >> 1) as usize] = (ptr >> 16) as u16;
         regs[((hi + 2) >> 1) as usize] = ptr as u16;
     }
-    // Lores at 2x and 4x: the picture's no-delay position is DDFSTRT's, as at 1x, and
-    // the delay turns within the fetch unit's 32 or 64 pixels, offset by how far
-    // DDFSTRT sits past the unit grid counted from $18 (the earliest DDFSTRT): on the
-    // grid ($38) 0-63 move the picture right from $81; half a unit past ($30 at 2x, $48
-    // at 4x) the delay's second half lands left of the first. Soccer Kid and James Pond
-    // 2 ($30 at 2x, window at $91 / $90, scrolling 0-31 with a panel unscrolled from
-    // $81) and Banshee ($48 at 4x, a 256-pixel window at $C1, delay 32.5) all show their
+    // Lores, every fetch mode: the picture's no-delay position is DDFSTRT's, and the
+    // delay turns within the shifter's 16, 32 or 64 pixels, offset by how far DDFSTRT
+    // sits past the fetch unit grid counted from $18 (the earliest DDFSTRT). The shifter
+    // takes each word in when its own count reaches the delay, and that count runs on
+    // the grid, so a DDFSTRT off it moves where the delay wraps. On the grid ($38) the
+    // delay just moves the picture right from DDFSTRT. Half a unit past it the delay's
+    // second half lands left of the first: Settlers' panel and Bubble and Squeak ($2C /
+    // $34 at 1x: units fetched from $28 / $30, the delay wrapping between 7 and 8, where
+    // Bubble and Squeak steps its pointers as it scrolls), Soccer Kid and James Pond 2
+    // ($30 at 2x, window at $91 / $90, scrolling 0-31 with a panel unscrolled from $81)
+    // and Banshee ($48 at 4x, a 256-pixel window at $C1, delay 32.5) all show their
     // whole window this way. (In the shifter's terms: base `start` less `skew`, and the
     // delay plus `skew` wrapped.)
-    let (start, skew) = if fetch == 1 {
-        (from_h * 2 + if res == 4 { 17 } else { 9 }, 0)
-    } else if res == 4 {
-        let past_grid = ddfstrt.wrapping_sub(0x18) & (unit - 1);
+    // Hires and super-hires at 1x: DDFSTRT's ignored low bits keep it on their grid.
+    let (start, skew) = if res == 4 {
+        let ddf = (rr(regs, 0x092) & 0xFC) as u32;
+        let past_grid = ddf.wrapping_sub(0x18) & (unit - 1);
         let skew = unit - past_grid;
-        ((from_h + ddfstrt - first) * 2 + 17 + 2 * skew, skew)
+        ((from_h + ddf - first) * 2 + 17 + 2 * skew, skew)
+    } else if fetch == 1 {
+        (from_h * 2 + 9, 0)
     } else {
         ((from_h + unit) * 2 + 1, ddfstrt - first)
     };
@@ -1290,6 +1297,14 @@ mod tests {
         assert_eq!(first_pixels_fm(0x2600, 0x0A00, 3, 0x48).0, b0 - 63, "32.5: 31.5 left of no delay");
         // AGA fine bits: PF1 bits 8-9 = 2/4 lores pixel = 1 framebuffer pixel.
         assert_eq!(first_pixels(0x2600, 0x0200), (a + 1, a));
+        // Half a unit past the grid at 1x ($34, Bubble and Squeak): the delay wraps
+        // between 7 and 8, so 7 then 8 with the pointers a word back moves the picture
+        // one pixel on (its 16 less 15), and no delay shows as at $38.
+        let h0 = first_pixels_fm(0x2600, 0x0000, 0, 0x38).0;
+        assert_eq!(first_pixels_fm(0x2600, 0x0000, 0, 0x34).0, h0);
+        assert_eq!(first_pixels_fm(0x2600, 0x0007, 0, 0x34).0, h0 + 14);
+        assert_eq!(first_pixels_fm(0x2600, 0x0008, 0, 0x34).0, h0 - 16, "8: DDFSTRT's own position");
+        assert_eq!(first_pixels_fm(0x2600, 0x000F, 0, 0x34).0, h0 - 2);
     }
 
     #[test]
