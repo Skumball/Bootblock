@@ -8,7 +8,10 @@ nothing to configure beyond a few folders: your Kickstart ROMs, WHDLoad, your ga
 - A1200, AGA chipset, PAL; 2 MB chip RAM + 8 MB fast RAM
 - 68030 (no FPU), its speed set with one slider for every game (green to red, left to
   right; beside Show WHDLoad options in the list, or in a game with the mouse let go):
-  - **Fixed 14 MHz** at the left end: a stock A1200, memory as slow as chip RAM
+  - **Fixed 7 MHz** at the left end: about an A500's speed, a 68000 on a 16-bit bus
+    (SysInfo: about 537 Dhrystones vs 528-539 on a real A500 or A600), for older games
+    that run too fast even at 14 MHz. The overall speed, not cycle-exact timing.
+  - **Fixed 14 MHz** next: a stock A1200, memory as slow as chip RAM
     (SysInfo: 1695 Dhrystones vs 1710 on a real one), for games that run too fast.
   - **Dynamic**, shown as **Up to 56 MHz** (the setting at first), then 70 and so on
     in 14 MHz steps up to **168 MHz** at the right end: from 56 MHz up to that top speed, rising while the PC

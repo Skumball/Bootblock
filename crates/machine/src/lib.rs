@@ -80,6 +80,11 @@ pub struct Machine {
     pub cpu_speed: u32,
     /// Leftover fraction of a clock from running the CPU faster.
     speed_rem: u64,
+    /// The CPU waits three times as long for chip RAM, the custom chips and the CIAs,
+    /// as a 7 MHz 68000 does with its slower bus cycles on a 16-bit bus (two accesses
+    /// for every 32-bit one): with `CPU_SPEED_A500` and stock timing, the frontend's
+    /// Fixed 7 MHz.
+    pub narrow_bus: bool,
     /// The last backward branch's target and the CPU's state there (see `idle`).
     idle_mark: IdleMark,
     /// CPU clocks skipped by `idle` (for measurement).
@@ -109,6 +114,13 @@ pub const CPU_MHZ: f64 = 28.37516;
 /// sixteenths of a 28 MHz 68030's own speed. SysInfo gives 1695 Dhrystones and 1.76
 /// MIPS here, against 1710 and 1.78 for a stock A1200.
 pub const CPU_SPEED_SLOW: u32 = 7;
+
+/// An A500's 7 MHz 68000 (the frontend's Fixed 7 MHz, with `Machine::set_stock` and
+/// `Machine::narrow_bus`): an eighth of a 28 MHz 68030's own speed, half an A1200's
+/// clock with about twice the clocks per instruction. SysInfo's speed test does 582
+/// loops here against 1838 at Fixed 14 MHz, about 537 Dhrystones, against 528-539 for
+/// an A500 or A600. Not cycle-exact: the speed overall, not each instruction's timing.
+pub const CPU_SPEED_A500: u32 = 2;
 
 /// The frontend's Dynamic speed (chosen per game): the CPU as fast as the host keeps up
 /// with, from the usual 56 MHz to 3 times that (168 MHz). How much of a frame's 20 ms
@@ -185,6 +197,7 @@ impl Machine {
             content_seen: Default::default(),
             cpu_speed: CPU_SPEED,
             speed_rem: 0,
+            narrow_bus: false,
             idle_mark: IdleMark::default(),
             idle_skipped: 0,
             back: vec![0; FB_W * SCREEN_ROWS],
@@ -411,6 +424,7 @@ impl Machine {
             let own = (d - wait) * 16 + self.speed_rem;
             let speed = self.cpu_speed.max(1) as u64;
             self.speed_rem = own % speed;
+            let wait = if self.narrow_bus { wait * 3 } else { wait };
             self.cpu.cycles = c0 + wait + own / speed;
         }
         self.update_ipl();
@@ -802,6 +816,7 @@ impl Machine {
         // Into a fresh machine, so a damaged file can't leave this one half changed.
         let mut m = Machine::new(self.bus.kick.clone());
         m.cpu_speed = self.cpu_speed;
+        m.narrow_bus = self.narrow_bus;
         m.bus.stock = self.bus.stock;
         // The game's floppies (a snapshot keeps only those written to).
         m.bus.floppy.disks = self.bus.floppy.disks.clone();

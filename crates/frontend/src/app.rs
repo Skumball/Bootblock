@@ -1237,27 +1237,31 @@ struct SliderLook {
     dragging: bool,
 }
 
-/// The speed slider's stops: Fixed 14 MHz, then Dynamic up to 56, 70 ... 168 MHz ("Up to").
-const SPEED_STOPS: u32 = 2 + (config::DYNAMIC_MAX_MHZ - config::DYNAMIC_MIN_MHZ) / config::DYNAMIC_STEP_MHZ;
+/// The speed slider's stops: Fixed 7 MHz, Fixed 14 MHz, then Dynamic up to 56, 70 ...
+/// 168 MHz ("Up to").
+const SPEED_STOPS: u32 = 3 + (config::DYNAMIC_MAX_MHZ - config::DYNAMIC_MIN_MHZ) / config::DYNAMIC_STEP_MHZ;
 
 /// The speed slider's width: three rows' height (about 120 pixels at 1080p).
 fn speed_track_w(row_h: i32) -> i32 {
     row_h * 3
 }
 
-/// Which stop a speed is: 0 for Fixed, then Dynamic's top speeds.
+/// Which stop a speed is: 0 for Fixed 7 MHz, 1 for Fixed 14 MHz, then Dynamic's top
+/// speeds.
 fn speed_stop(speed: Speed, cap: u32) -> u32 {
     match speed {
-        Speed::Fixed => 0,
-        Speed::Dynamic => 1 + (cap.clamp(config::DYNAMIC_MIN_MHZ, config::DYNAMIC_MAX_MHZ) - config::DYNAMIC_MIN_MHZ) / config::DYNAMIC_STEP_MHZ,
+        Speed::Fixed7 => 0,
+        Speed::Fixed => 1,
+        Speed::Dynamic => 2 + (cap.clamp(config::DYNAMIC_MIN_MHZ, config::DYNAMIC_MAX_MHZ) - config::DYNAMIC_MIN_MHZ) / config::DYNAMIC_STEP_MHZ,
     }
 }
 
-/// The speed at a stop: Fixed, or Dynamic with its top speed.
+/// The speed at a stop: Fixed 7 or 14 MHz, or Dynamic with its top speed.
 fn stop_speed(stop: u32) -> (Speed, Option<u32>) {
     match stop {
-        0 => (Speed::Fixed, None),
-        n => (Speed::Dynamic, Some(config::DYNAMIC_MIN_MHZ + (n.min(SPEED_STOPS - 1) - 1) * config::DYNAMIC_STEP_MHZ)),
+        0 => (Speed::Fixed7, None),
+        1 => (Speed::Fixed, None),
+        n => (Speed::Dynamic, Some(config::DYNAMIC_MIN_MHZ + (n.min(SPEED_STOPS - 1) - 2) * config::DYNAMIC_STEP_MHZ)),
     }
 }
 
@@ -1286,9 +1290,10 @@ fn speed_colour(f: f64) -> u32 {
     rgb(to(r), to(g), to(0.0))
 }
 
-/// What the slider is set to, after it: "Fixed 14 MHz" or "Up to 126 MHz".
+/// What the slider is set to, after it: "Fixed 7 MHz", "Fixed 14 MHz" or "Up to 126 MHz".
 fn speed_text(speed: Speed, cap: u32) -> String {
     match speed {
+        Speed::Fixed7 => "Fixed 7 MHz".into(),
         Speed::Fixed => "Fixed 14 MHz".into(),
         Speed::Dynamic => format!("Up to {cap} MHz"),
     }
@@ -5266,25 +5271,27 @@ mod speed_label_tests {
 
     #[test]
     fn speed_text_after_the_slider() {
+        assert_eq!(speed_text(Speed::Fixed7, 126), "Fixed 7 MHz");
         assert_eq!(speed_text(Speed::Fixed, 126), "Fixed 14 MHz");
         assert_eq!(speed_text(Speed::Dynamic, 126), "Up to 126 MHz");
         assert_eq!(mhz_now(machine::FASTER_MAX), "168");
         assert_eq!(mhz_now(machine::CPU_SPEED), "56");
     }
 
-    /// The speed slider: Fixed 14 MHz at the left, then Dynamic up to 56, 70 ... 168
-    /// MHz, the nearest stop taken (here a 90-pixel track, 10 pixels a stop).
+    /// The speed slider: Fixed 7 and 14 MHz at the left, then Dynamic up to 56, 70 ...
+    /// 168 MHz, the nearest stop taken (here a 100-pixel track, 10 pixels a stop).
     #[test]
     fn slider_stops_from_fixed_to_168() {
-        assert_eq!(SPEED_STOPS, 10);
-        let t = RECT { left: 100, top: 0, right: 190, bottom: 40 };
-        assert_eq!(stop_speed(stop_at(t, 100)), (Speed::Fixed, None));
-        assert_eq!(stop_speed(stop_at(t, 50)), (Speed::Fixed, None));
-        assert_eq!(stop_speed(stop_at(t, 110)), (Speed::Dynamic, Some(56)));
-        assert_eq!(stop_speed(stop_at(t, 104)), (Speed::Fixed, None));
-        assert_eq!(stop_speed(stop_at(t, 106)), (Speed::Dynamic, Some(56)));
-        assert_eq!(stop_speed(stop_at(t, 120)), (Speed::Dynamic, Some(70)));
-        assert_eq!(stop_speed(stop_at(t, 190)), (Speed::Dynamic, Some(168)));
+        assert_eq!(SPEED_STOPS, 11);
+        let t = RECT { left: 100, top: 0, right: 200, bottom: 40 };
+        assert_eq!(stop_speed(stop_at(t, 100)), (Speed::Fixed7, None));
+        assert_eq!(stop_speed(stop_at(t, 50)), (Speed::Fixed7, None));
+        assert_eq!(stop_speed(stop_at(t, 110)), (Speed::Fixed, None));
+        assert_eq!(stop_speed(stop_at(t, 104)), (Speed::Fixed7, None));
+        assert_eq!(stop_speed(stop_at(t, 106)), (Speed::Fixed, None));
+        assert_eq!(stop_speed(stop_at(t, 120)), (Speed::Dynamic, Some(56)));
+        assert_eq!(stop_speed(stop_at(t, 130)), (Speed::Dynamic, Some(70)));
+        assert_eq!(stop_speed(stop_at(t, 200)), (Speed::Dynamic, Some(168)));
         assert_eq!(stop_speed(stop_at(t, 400)), (Speed::Dynamic, Some(168)));
         // Every stop round trip.
         for stop in 0..SPEED_STOPS {

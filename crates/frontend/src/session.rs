@@ -94,8 +94,13 @@ impl Session {
     pub fn set_speed(&mut self, speed: crate::config::Speed) {
         use crate::config::Speed;
         self.faster = speed == Speed::Dynamic;
-        self.m.set_stock(speed == Speed::Fixed);
-        self.m.cpu_speed = if speed == Speed::Fixed { machine::CPU_SPEED_SLOW } else { machine::CPU_SPEED };
+        self.m.set_stock(speed != Speed::Dynamic);
+        self.m.narrow_bus = speed == Speed::Fixed7;
+        self.m.cpu_speed = match speed {
+            Speed::Fixed7 => machine::CPU_SPEED_A500,
+            Speed::Fixed => machine::CPU_SPEED_SLOW,
+            Speed::Dynamic => machine::CPU_SPEED,
+        };
     }
 
     /// Dynamic's top speed, in MHz (from config::DYNAMIC_MIN_MHZ to DYNAMIC_MAX_MHZ): a

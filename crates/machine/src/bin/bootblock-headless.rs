@@ -384,9 +384,16 @@ fn main() {
         m.cpu_speed = (x * 16.0).round().max(1.0) as u32;
     }
     let faster = std::env::var_os("AMIGA_FASTER").is_some();
-    // AMIGA_STOCK=1: stock A1200 timing (as the frontend's Fixed 14 MHz, with AMIGA_CPU_SPEED=0.4375).
+    // AMIGA_STOCK=1: stock A1200 timing (as the frontend's Fixed 14 MHz, with AMIGA_SPEED=7).
     if std::env::var_os("AMIGA_STOCK").is_some() {
         m.set_stock(true);
+    }
+    // AMIGA_A500=1: the frontend's Fixed 7 MHz (stock timing, the CPU's waits on the
+    // chip bus three times as long, its own work at CPU_SPEED_A500).
+    if std::env::var_os("AMIGA_A500").is_some() {
+        m.set_stock(true);
+        m.narrow_bus = true;
+        m.cpu_speed = machine::CPU_SPEED_A500;
     }
     let mut first = 0;
     if let Some((file, n)) = &load_state {

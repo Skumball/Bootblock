@@ -47,6 +47,8 @@ pub struct Config {
 /// How fast a game's CPU runs, chosen per game in the list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Speed {
+    /// An A500's speed: 7 MHz 68000 on a 16-bit bus, memory as slow as chip RAM.
+    Fixed7,
     /// A stock A1200's speed: 14 MHz 68020, memory as slow as chip RAM.
     Fixed,
     /// From 56 MHz up to 168 MHz, as fast as the PC keeps up with.
@@ -64,6 +66,7 @@ impl Speed {
 
     pub fn name(self) -> &'static str {
         match self {
+            Speed::Fixed7 => "Fixed7",
             Speed::Fixed => "Fixed",
             Speed::Dynamic => "Dynamic",
         }
@@ -149,9 +152,15 @@ impl Config {
                 "floppies" => c.floppies = Some(PathBuf::from(v)),
                 "last_folder" => c.last_folder = Some(PathBuf::from(v)),
                 "whdload" => c.whdload = Some(PathBuf::from(v)),
-                // "speed=fixed" or "speed=dynamic". (Per game before, "speed=Folder:fixed":
+                // "speed=fixed7", "speed=fixed" or "speed=dynamic". (Per game before, "speed=Folder:fixed":
                 // those lines are passed over.)
-                "speed" if !v.contains(':') => c.speed = if v.trim().eq_ignore_ascii_case("fixed") { Speed::Fixed } else { Speed::Dynamic },
+                "speed" if !v.contains(':') => {
+                    c.speed = match v.trim().to_ascii_lowercase().as_str() {
+                        "fixed7" => Speed::Fixed7,
+                        "fixed" => Speed::Fixed,
+                        _ => Speed::Dynamic,
+                    }
+                }
                 // Dynamic's top speed: "speed_cap=112" (per game before, passed over too).
                 "speed_cap" if !v.contains(':') => {
                     if let Ok(m) = v.trim().parse::<u32>() {
@@ -401,6 +410,8 @@ mod tests {
         assert_eq!(old.roms, Some(PathBuf::from("/amiga/roms")));
         assert_eq!(Config::parse("volume=80\n").volume, 75, "the old default doesn't carry over");
         // Speeds set per game before are passed over: Dynamic up to 56 MHz, as at first.
+        assert_eq!(Config::parse("speed=fixed7\n").speed, Speed::Fixed7);
+        assert_eq!(Config::parse(&Config { speed: Speed::Fixed7, ..Default::default() }.to_text()).speed, Speed::Fixed7);
         let old = Config::parse("speed=Zool:fixed\nspeed_cap=AB3D2:112\nfaster=Doom\n");
         assert_eq!((old.speed, old.cap), (Speed::Dynamic, 56));
     }
