@@ -13,6 +13,7 @@ pub enum Ea {
 impl Cpu {
     /// Decode the effective address in the low six bits of `field` (mode in bits 5..3,
     /// register in bits 2..0). Post-increment and pre-decrement are applied here.
+    #[inline(always)]
     pub(crate) fn ea<B: Bus>(&mut self, bus: &mut B, field: u16, size: Size) -> Ea {
         let mode = (field >> 3) & 7;
         let reg = (field & 7) as usize;
@@ -60,11 +61,12 @@ impl Cpu {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn step_size(reg: usize, size: Size) -> u32 {
         if reg == 7 && size == Size::Byte { 2 } else { size.bytes() }
     }
 
+    #[inline(always)]
     fn ea_indexed<B: Bus>(&mut self, bus: &mut B, base: u32) -> u32 {
         let ext = self.fetch16(bus);
         let r = ((ext >> 12) & 15) as usize;
@@ -76,7 +78,12 @@ impl Cpu {
             self.cycles += 1;
             return base.wrapping_add(ext as u8 as i8 as i32 as u32).wrapping_add(idx);
         }
-        // Full format.
+        self.ea_full(bus, base, ext, idx)
+    }
+
+    /// The 68020's full extension word format.
+    #[inline(never)]
+    fn ea_full<B: Bus>(&mut self, bus: &mut B, base: u32, ext: u16, idx: u32) -> u32 {
         self.cycles += 3;
         let base = if ext & 0x80 != 0 { 0 } else { base };
         let idx = if ext & 0x40 != 0 { 0 } else { idx };
@@ -104,6 +111,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn read_ea<B: Bus>(&mut self, bus: &mut B, ea: Ea, size: Size) -> u32 {
         match ea {
             Ea::D(r) => self.d[r] & size.mask(),
@@ -117,6 +125,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn write_ea<B: Bus>(&mut self, bus: &mut B, ea: Ea, size: Size, v: u32) {
         match ea {
             Ea::D(r) => self.d[r] = (self.d[r] & !size.mask()) | (v & size.mask()),
@@ -131,6 +140,7 @@ impl Cpu {
     }
 
     /// Address of a control-mode EA (JMP, JSR, LEA, PEA, MOVEM, bitfields, ...).
+    #[inline(always)]
     pub(crate) fn ea_addr<B: Bus>(&mut self, bus: &mut B, field: u16) -> u32 {
         match self.ea(bus, field, Size::Long) {
             Ea::Mem(a) => a,

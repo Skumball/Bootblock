@@ -445,15 +445,15 @@ struct App {
     mouse_pos: (i32, i32),
     /// Where the WHDLoad options tick box was drawn (click target).
     checkbox: RECT,
-    /// The selected game's speed slider (its track), in the list's footer.
-    speed_track: RECT,
+    /// The speed buttons in the list's header.
+    speed_buttons: [RECT; 3],
     /// The Load button under them: starts the selected game, as a double click does.
     load_button: RECT,
-    /// In a game with the mouse let go: its speed slider (its track), bottom left.
-    game_speed_track: RECT,
+    /// In a game with the mouse let go: the speed buttons, bottom left.
+    game_speed_buttons: [RECT; 3],
     /// The Controls menu, while it's open.
     controls_menu: Option<ControlsMenu>,
-    /// The Dynamic speed shown in a game (when it was read, sixteenths of 28 MHz).
+    /// The Max speed shown in a game (when it was read, sixteenths of 28 MHz).
     fast_shown: Option<(f64, u32)>,
     /// A snapshot slot whose cross was clicked: its "Delete?" button shows until the next
     /// click.
@@ -1158,13 +1158,23 @@ unsafe fn fill_circle(dc: HDC, cx: i32, cy: i32, r: i32, brush: HBRUSH) {
     }
 }
 
-/// The speed row: "Speed", the speed slider, then what it's set to ("Fixed 14 MHz" or
-/// "Up to 126 MHz", and in a game the speed just now in brackets). On `panel`, a
-/// background behind it all. Returns the slider's track and where the row ends.
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_speed_row(dc: HDC, left: i32, top: i32, row_h: i32, chosen: Speed, cap: u32, now: Option<u32>, panel: Option<u32>, slider: SliderLook) -> (RECT, i32) {
+/// Where the speed row goes and how it looks: in the list's header, or in a game (smaller,
+/// on a panel of its own, with Max's speed just now after it).
+#[derive(Clone, Copy)]
+enum SpeedRow {
+    /// Its left and top, and where it must end by.
+    Header { left: i32, top: i32, right: i32 },
+    /// Its panel's left and bottom, and Max's speed now in MHz.
+    Game { left: i32, bottom: i32, now: Option<u32> },
+}
+
+/// The speed row: one button for each speed, joined in a strip, the chosen one filled in and
+/// the one under the mouse lit. Returns the buttons' places, slowest first.
+unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, lit: Option<Speed>) -> [RECT; 3] {
     let face = wide("Segoe UI");
-    let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let in_game = matches!(place, SpeedRow::Game { .. });
+    let font_h = if in_game { row_h * 3 / 5 } else { row_h * 3 / 4 };
+    let font = CreateFontW(font_h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
     let old_font = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     let width = |s: &str| {
@@ -1173,129 +1183,86 @@ unsafe fn draw_speed_row(dc: HDC, left: i32, top: i32, row_h: i32, chosen: Speed
         GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
         sz.cx
     };
-    let text = |x: i32, s: &str| {
+    let text = |x: i32, mid: i32, s: &str| {
         let v: Vec<u16> = s.encode_utf16().collect();
-        TextOutW(dc, x, top + row_h / 8, v.as_ptr(), v.len() as i32);
+        TextOutW(dc, x, mid - font_h / 2, v.as_ptr(), v.len() as i32);
     };
-    let gap = row_h / 3;
-    let cy = top + row_h / 2;
-    let label = "Speed";
-    let setting = speed_text(chosen, cap);
-    let now_text = now.filter(|_| chosen == Speed::Dynamic).map(|n| format!("({n})"));
-    let track_w = speed_track_w(row_h);
-    let tl = left + width(label) + gap;
-    let sx = tl + track_w + gap;
-    let mut end = sx + width(&setting);
-    if let Some(t) = &now_text {
-        end += gap / 2 + width(t);
-    }
-    if let Some(c) = panel {
-        let b = CreateSolidBrush(c);
-        FillRect(dc, &RECT { left: left - gap, top, right: end + gap, bottom: top + row_h }, b);
-        DeleteObject(b);
-    }
-    SetTextColor(dc, rgb(0xC0, 0xC8, 0xE0));
-    text(left, label);
-    // The track, green at the slow end to red at the fast end, and the knob at the stop
-    // chosen.
-    let th = (row_h / 10).max(3);
-    for i in 0..track_w {
-        let b = CreateSolidBrush(speed_colour(i as f64 / (track_w - 1).max(1) as f64));
-        FillRect(dc, &RECT { left: tl + i, top: cy - th, right: tl + i + 1, bottom: cy + th }, b);
-        DeleteObject(b);
-    }
-    let at = tl + track_w * speed_stop(chosen, cap) as i32 / (SPEED_STOPS - 1) as i32;
-    let kw = (row_h / 7).max(4);
-    let edge = CreateSolidBrush(rgb(0x10, 0x18, 0x30));
-    let knob = CreateSolidBrush(if slider.dragging {
-        rgb(0xFF, 0xB0, 0x40)
-    } else if slider.lit {
-        rgb(0xFF, 0xD8, 0xA0)
-    } else {
-        rgb(0xFF, 0xFF, 0xFF)
-    });
-    let k = RECT { left: at - kw / 2, top: cy - row_h / 4, right: at - kw / 2 + kw, bottom: cy + row_h / 4 };
-    FillRect(dc, &RECT { left: k.left - 1, top: k.top - 1, right: k.right + 1, bottom: k.bottom + 1 }, edge);
-    FillRect(dc, &k, knob);
+    let line = (row_h / 20).max(1);
+    let strip = match place {
+        SpeedRow::Header { left, top, right } => {
+            SetTextColor(dc, rgb(0xC0, 0xC8, 0xE0));
+            text(left, top + row_h / 2, "Speed");
+            let l = left + width("Speed") + row_h * 2 / 5;
+            // (Narrower in a window too narrow for them, short of the search box.)
+            let w = (row_h * 9 + line).min(right - l);
+            RECT { left: l, top, right: l + w, bottom: top + row_h }
+        }
+        SpeedRow::Game { left, bottom, now } => {
+            let pad = row_h / 5;
+            let l = left + pad;
+            let strip = RECT { left: l, top: bottom - pad - row_h * 7 / 8, right: l + row_h * 6 + line, bottom: bottom - pad };
+            let now = now.map(|n| format!("({n} MHz)"));
+            let gap = row_h / 4;
+            let end = strip.right + now.as_ref().map_or(0, |t| gap + width(t));
+            let panel = CreateSolidBrush(rgb(0x22, 0x32, 0x5C));
+            FillRect(dc, &RECT { left, top: strip.top - pad, right: end + pad, bottom }, panel);
+            DeleteObject(panel);
+            if let Some(t) = &now {
+                SetTextColor(dc, rgb(0x90, 0xA0, 0xC0));
+                text(strip.right + gap, (strip.top + strip.bottom) / 2, t);
+            }
+            strip
+        }
+    };
+    let edge = CreateSolidBrush(rgb(0x40, 0x78, 0xD0));
+    FillRect(dc, &strip, edge);
     DeleteObject(edge);
-    DeleteObject(knob);
-    SetTextColor(dc, if slider.lit || slider.dragging { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0xC0, 0xC8, 0xE0) });
-    text(sx, &setting);
-    if let Some(t) = &now_text {
-        SetTextColor(dc, rgb(0x80, 0x90, 0xB0));
-        text(sx + width(&setting) + gap / 2, t);
+    let buttons = speed_buttons(strip, line);
+    for (r, speed) in buttons.iter().zip(SPEEDS) {
+        let (on, lit) = (speed == chosen, lit == Some(speed));
+        let fill = CreateSolidBrush(if on {
+            rgb(0x30, 0x60, 0xB0)
+        } else if lit {
+            rgb(0x28, 0x3C, 0x68)
+        } else {
+            rgb(0x19, 0x21, 0x3F)
+        });
+        FillRect(dc, &RECT { left: r.left + line, top: r.top + line, right: r.right, bottom: r.bottom - line }, fill);
+        DeleteObject(fill);
+        SetTextColor(dc, if on || lit { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0xC0, 0xC8, 0xE0) });
+        let label = speed_text(speed);
+        text((r.left + line + r.right - width(label)) / 2, (r.top + r.bottom) / 2, label);
     }
     SelectObject(dc, old_font);
     DeleteObject(font);
-    (RECT { left: tl, top, right: tl + track_w, bottom: top + row_h }, end)
+    buttons
 }
 
-/// How the speed slider is drawn: under the mouse, or being dragged.
-#[derive(Clone, Copy, Default)]
-struct SliderLook {
-    lit: bool,
-    dragging: bool,
+/// The speeds to choose from, slowest first.
+const SPEEDS: [Speed; 3] = [Speed::Fixed7, Speed::Fixed, Speed::Max];
+
+/// `strip` shared out between the speeds' buttons, with no gaps: each has its left edge line
+/// (`line` wide), and the strip's right edge line is left over.
+fn speed_buttons(strip: RECT, line: i32) -> [RECT; 3] {
+    let w = (strip.right - line - strip.left).max(0);
+    let n = SPEEDS.len() as i32;
+    std::array::from_fn(|i| {
+        let i = i as i32;
+        RECT { left: strip.left + w * i / n, right: strip.left + w * (i + 1) / n, ..strip }
+    })
 }
 
-/// The speed slider's stops: Fixed 7 MHz, Fixed 14 MHz, then Dynamic up to 56, 70 ...
-/// 168 MHz ("Up to").
-const SPEED_STOPS: u32 = 3 + (config::DYNAMIC_MAX_MHZ - config::DYNAMIC_MIN_MHZ) / config::DYNAMIC_STEP_MHZ;
-
-/// The speed slider's width: three rows' height (about 120 pixels at 1080p).
-fn speed_track_w(row_h: i32) -> i32 {
-    row_h * 3
+/// The speed whose button is at `x`, `y`.
+fn speed_at(buttons: &[RECT; 3], x: i32, y: i32) -> Option<Speed> {
+    buttons.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|i| SPEEDS[i])
 }
 
-/// Which stop a speed is: 0 for Fixed 7 MHz, 1 for Fixed 14 MHz, then Dynamic's top
-/// speeds.
-fn speed_stop(speed: Speed, cap: u32) -> u32 {
+/// A speed's name on its button.
+fn speed_text(speed: Speed) -> &'static str {
     match speed {
-        Speed::Fixed7 => 0,
-        Speed::Fixed => 1,
-        Speed::Dynamic => 2 + (cap.clamp(config::DYNAMIC_MIN_MHZ, config::DYNAMIC_MAX_MHZ) - config::DYNAMIC_MIN_MHZ) / config::DYNAMIC_STEP_MHZ,
-    }
-}
-
-/// The speed at a stop: Fixed 7 or 14 MHz, or Dynamic with its top speed.
-fn stop_speed(stop: u32) -> (Speed, Option<u32>) {
-    match stop {
-        0 => (Speed::Fixed7, None),
-        1 => (Speed::Fixed, None),
-        n => (Speed::Dynamic, Some(config::DYNAMIC_MIN_MHZ + (n.min(SPEED_STOPS - 1) - 2) * config::DYNAMIC_STEP_MHZ)),
-    }
-}
-
-/// The stop nearest `x` on the slider whose track is `track`.
-fn stop_at(track: RECT, x: i32) -> u32 {
-    let last = (SPEED_STOPS - 1) as i32;
-    let w = (track.right - track.left).max(1);
-    (((x - track.left) * last + w / 2) / w).clamp(0, last) as u32
-}
-
-/// Over the speed slider `track` (with a little to spare at each end)?
-fn over_speed(track: RECT, x: i32, y: i32, row_h: i32) -> bool {
-    track.right > track.left && x >= track.left - row_h / 4 && x < track.right + row_h / 4 && y >= track.top && y < track.bottom
-}
-
-/// The slider's colour `f` of the way along (0 to 1): green through yellow to red.
-fn speed_colour(f: f64) -> u32 {
-    // Hue from 120 degrees (green) down to 0 (red), fairly bright and full.
-    let h = 120.0 * (1.0 - f.clamp(0.0, 1.0));
-    let (s, v) = (0.75, 0.85);
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let (r, g) = if h < 60.0 { (c, x) } else { (x, c) };
-    let m = v - c;
-    let to = |u: f64| ((u + m) * 255.0).round() as u8;
-    rgb(to(r), to(g), to(0.0))
-}
-
-/// What the slider is set to, after it: "Fixed 7 MHz", "Fixed 14 MHz" or "Up to 126 MHz".
-fn speed_text(speed: Speed, cap: u32) -> String {
-    match speed {
-        Speed::Fixed7 => "Fixed 7 MHz".into(),
-        Speed::Fixed => "Fixed 14 MHz".into(),
-        Speed::Dynamic => format!("Up to {cap} MHz"),
+        Speed::Fixed7 => "7 MHz",
+        Speed::Fixed => "14 MHz",
+        Speed::Max => "Max",
     }
 }
 
@@ -1752,11 +1719,11 @@ impl App {
         self.session.is_some() && self.mouse_released
     }
 
-    /// Dynamic's speed now ("~168 MHz", updated once a second as it moves frame to
-    /// frame), if the game runs at Dynamic.
-    fn dynamic_now(&mut self) -> Option<u32> {
+    /// Max's speed now (updated once a second as it moves frame to frame), if the game
+    /// runs at Max.
+    fn max_now(&mut self) -> Option<u32> {
         let chosen = self.cfg.speed;
-        let fast_now = self.session.as_ref().filter(|_| chosen == Speed::Dynamic).map(|s| s.m.cpu_speed);
+        let fast_now = self.session.as_ref().filter(|_| chosen == Speed::Max).map(|s| s.m.max_speed_now);
         let t = now(self.qpc_freq);
         if self.fast_shown.is_none_or(|(at, _)| t - at >= 1.0) || fast_now.is_none() {
             self.fast_shown = fast_now.map(|v| (t, v));
@@ -1764,16 +1731,18 @@ impl App {
         self.fast_shown.map(|(_, v)| v)
     }
 
-    /// In a game, bottom left: the speed slider (the same setting as the list's), with
-    /// Dynamic's speed just now after it.
+    /// In a game, bottom left: the speed buttons (the same setting as the list's), with
+    /// Max's speed just now after it.
     unsafe fn draw_game_speed(&mut self, dc: HDC, h: i32) {
         let row_h = self.layout().0;
-        let (chosen, cap) = (self.cfg.speed, self.cfg.cap);
-        let bg_rgb = rgb(0x18, 0x22, 0x40);
-        let now = self.dynamic_now().and_then(|v| mhz_now(v).parse().ok());
-        let top = h - row_h * 3 / 2;
-        let look = SliderLook { lit: self.hover == Hover::SpeedSlider && self.mouse_released, dragging: self.dragging == Some(Drag::Speed) };
-        (self.game_speed_track, _) = draw_speed_row(dc, row_h, top, row_h, chosen, cap, now, Some(bg_rgb), look);
+        let chosen = self.cfg.speed;
+        let now = self.max_now().and_then(|v| mhz_now(v).parse().ok());
+        let lit = match self.hover {
+            Hover::Speed(s) if self.mouse_released => Some(s),
+            _ => None,
+        };
+        let place = SpeedRow::Game { left: row_h * 2 / 3, bottom: h - row_h / 2, now };
+        self.game_speed_buttons = draw_speed_row(dc, place, row_h, chosen, lit);
     }
 
     fn layout(&self) -> (i32, i32, usize) {
@@ -1782,7 +1751,7 @@ impl App {
         // Below the folder buttons and the search row.
         let top = row_h * HEADER_ROW / 8 + row_h * 3 / 2;
         // Below the list: status line, selected game's full title (two rows high), its
-        // speed (Fixed, Dynamic).
+        // speed.
         (row_h, top, ((h - top - row_h * 5) / row_h).max(1) as usize)
     }
 
@@ -2497,26 +2466,17 @@ impl App {
         }
     }
 
-    /// The speed slider at `x` (in the list's header, or in a game): the speed set to the
-    /// nearest stop (Fixed, or Dynamic up to a top speed) for every game, saved when the
-    /// slider is let go, and applied at once to the game running.
-    fn set_speed_at(&mut self, x: i32) {
-        let track = if self.session.is_some() { self.game_speed_track } else { self.speed_track };
-        let (speed, cap) = stop_speed(stop_at(track, x));
-        if speed == self.cfg.speed && cap.is_none_or(|c| c == self.cfg.cap) {
+    /// A speed button clicked (in the list's header, or in a game): the speed for every game,
+    /// saved, and applied at once to the game running.
+    fn choose_speed(&mut self, speed: Speed) {
+        if speed == self.cfg.speed {
             return;
         }
-        let was = self.cfg.speed;
         self.cfg.speed = speed;
-        let cap = cap.map(|c| self.cfg.set_cap(c));
         if let Some(s) = self.session.as_mut() {
-            if speed != was {
-                s.set_speed(speed);
-            }
-            if let Some(c) = cap {
-                s.set_cap(c);
-            }
+            s.set_speed(speed);
         }
+        self.cfg.save(&self.exe_dir).ok();
         // The speed shown in a game is the one now, not a second old.
         self.fast_shown = None;
         self.redraw = true;
@@ -2557,7 +2517,6 @@ impl App {
         match Session::start(&roms.kick, &roms.kickstarts, &self.whdloads, &game, self.cfg.whdload_options) {
             Ok(mut s) => {
                 s.set_speed(self.cfg.speed);
-                s.set_cap(self.cfg.cap);
                 s.controls = self.cfg.controls.clone();
                 self.session = Some(s);
                 // Start-up shows nothing: warp from the first frame.
@@ -2889,7 +2848,6 @@ impl App {
                     self.redraw = true;
                 }
                 Some(Drag::Volume) => self.set_volume_at(x),
-                Some(Drag::Speed) => self.set_speed_at(x),
                 Some(Drag::Doc(grab)) => {
                     if let Some(p) = self.doc_panel.as_mut() {
                         let (t, th) = (p.track, p.thumb.bottom - p.thumb.top);
@@ -2946,8 +2904,8 @@ impl App {
                             Hover::Load
                         } else if let Some(i) = slot {
                             Hover::Slot(i)
-                        } else if self.snap_menu.is_none() && over_speed(self.game_speed_track, x, y, self.layout().0) {
-                            Hover::SpeedSlider
+                        } else if let Some(s) = speed_at(&self.game_speed_buttons, x, y).filter(|_| self.snap_menu.is_none()) {
+                            Hover::Speed(s)
                         } else if self.snap_menu.is_none() && self.over_volume(x, y) {
                             Hover::Volume
                         } else {
@@ -3001,8 +2959,8 @@ impl App {
                             Hover::LaunchSlot(i)
                         } else if inside(self.checkbox) {
                             Hover::Checkbox
-                        } else if over_speed(self.speed_track, x, y, self.layout().0) {
-                            Hover::SpeedSlider
+                        } else if let Some(s) = speed_at(&self.speed_buttons, x, y) {
+                            Hover::Speed(s)
                         } else if inside(self.load_button) {
                             Hover::LoadGame
                         } else if self.over_volume(x, y) {
@@ -3022,7 +2980,7 @@ impl App {
             Event::MouseUp => {
                 if let Some(d) = self.dragging.take() {
                     unsafe { ReleaseCapture() };
-                    if d == Drag::Volume || d == Drag::Speed {
+                    if d == Drag::Volume {
                         self.cfg.save(&self.exe_dir).ok();
                     }
                     self.redraw = true;
@@ -3092,10 +3050,8 @@ impl App {
                         return true;
                     }
                     if self.snap_menu.is_none() {
-                        if over_speed(self.game_speed_track, x, y, self.layout().0) {
-                            self.dragging = Some(Drag::Speed);
-                            self.set_speed_at(x);
-                            unsafe { SetCapture(self.hwnd) };
+                        if let Some(s) = speed_at(&self.game_speed_buttons, x, y) {
+                            self.choose_speed(s);
                             return true;
                         }
                     }
@@ -3295,10 +3251,8 @@ impl App {
                         self.cfg.whdload_options = !self.cfg.whdload_options;
                         self.cfg.save(&self.exe_dir).ok();
                         self.redraw = true;
-                    } else if over_speed(self.speed_track, x, y, row_h) {
-                        self.dragging = Some(Drag::Speed);
-                        self.set_speed_at(x);
-                        unsafe { SetCapture(self.hwnd) };
+                    } else if let Some(s) = speed_at(&self.speed_buttons, x, y) {
+                        self.choose_speed(s);
                     } else if inside(self.load_button) {
                         // As a double click on the game: its programs offered first if
                         // its folder has more than one.
@@ -3812,8 +3766,14 @@ impl App {
             self.checkbox = RECT { left: margin - 4, top: cy, right: margin + bs + row_h / 3 + tw, bottom: cy + row_h };
             // The speed, for every game, beside it.
             {
-                let look = SliderLook { lit: self.hover == Hover::SpeedSlider, dragging: self.dragging == Some(Drag::Speed) };
-                (self.speed_track, _) = draw_speed_row(dc, self.checkbox.right + row_h * 3 / 2, cy, row_h, self.cfg.speed, self.cfg.cap, None, None, look);
+                let lit = match self.hover {
+                    Hover::Speed(s) => Some(s),
+                    _ => None,
+                };
+                // (The search box is nine rows' height wide: see below.)
+                let right = w - margin - row_h * 9 - row_h / 2;
+                let place = SpeedRow::Header { left: self.checkbox.right + row_h * 3 / 2, top: cy, right };
+                self.speed_buttons = draw_speed_row(dc, place, row_h, self.cfg.speed, lit);
                 SelectObject(dc, font);
             }
 
@@ -4930,11 +4890,10 @@ enum Hover {
     Paths,
     /// The "Show WHDLoad options" tick box.
     Checkbox,
-    /// The Load button under the selected game's speed slider.
+    /// The Load button under the selected game's title.
     LoadGame,
-    /// Dynamic's top speed down (0) or up (1), in the list or in a game.
-    /// The speed slider.
-    SpeedSlider,
+    /// A speed's button.
+    Speed(Speed),
     /// The volume slider.
     Volume,
     /// The list's scroll bar.
@@ -4970,7 +4929,7 @@ const ABOUT: &[&str] = &[
     "in-game UI.",
     "",
     "2 MB Chip RAM, 8 MB Fast RAM with AGA on an 030",
-    "then adjust the Speed slider as required.",
+    "then choose the Speed as required.",
     "",
     "Change your monitor refresh rate Hz to a multiple of",
     "50 for best results.",
@@ -4983,8 +4942,6 @@ enum Drag {
     /// A shelf's sideways scroll bar (shelf, pointer offset from the thumb's left).
     HScroll(usize, i32),
     Volume,
-    /// The speed slider (in the footer, or in a game).
-    Speed,
     /// The open ReadMe or Manual's scroll bar, with the pointer's offset from the thumb's top.
     Doc(i32),
 }
@@ -5088,10 +5045,10 @@ pub fn run() {
         exe_dir,
         checkbox: RECT::default(),
 
-        speed_track: RECT::default(),
+        speed_buttons: [RECT::default(); 3],
         load_button: RECT::default(),
 
-        game_speed_track: RECT::default(),
+        game_speed_buttons: [RECT::default(); 3],
         controls_menu: None,
         fast_shown: None,
         delete_confirm: None,
@@ -5270,37 +5227,23 @@ mod speed_label_tests {
     use super::*;
 
     #[test]
-    fn speed_text_after_the_slider() {
-        assert_eq!(speed_text(Speed::Fixed7, 126), "Fixed 7 MHz");
-        assert_eq!(speed_text(Speed::Fixed, 126), "Fixed 14 MHz");
-        assert_eq!(speed_text(Speed::Dynamic, 126), "Up to 126 MHz");
-        assert_eq!(mhz_now(machine::FASTER_MAX), "168");
+    fn speed_names() {
+        assert_eq!(SPEEDS.map(speed_text), ["7 MHz", "14 MHz", "Max"]);
+        assert_eq!(mhz_now(machine::MAX_SPEED), "1120");
         assert_eq!(mhz_now(machine::CPU_SPEED), "56");
     }
 
-    /// The speed slider: Fixed 7 and 14 MHz at the left, then Dynamic up to 56, 70 ...
-    /// 168 MHz, the nearest stop taken (here a 100-pixel track, 10 pixels a stop).
+    /// The speed buttons fill their strip side by side, and only a click on one chooses it.
     #[test]
-    fn slider_stops_from_fixed_to_168() {
-        assert_eq!(SPEED_STOPS, 11);
-        let t = RECT { left: 100, top: 0, right: 200, bottom: 40 };
-        assert_eq!(stop_speed(stop_at(t, 100)), (Speed::Fixed7, None));
-        assert_eq!(stop_speed(stop_at(t, 50)), (Speed::Fixed7, None));
-        assert_eq!(stop_speed(stop_at(t, 110)), (Speed::Fixed, None));
-        assert_eq!(stop_speed(stop_at(t, 104)), (Speed::Fixed7, None));
-        assert_eq!(stop_speed(stop_at(t, 106)), (Speed::Fixed, None));
-        assert_eq!(stop_speed(stop_at(t, 120)), (Speed::Dynamic, Some(56)));
-        assert_eq!(stop_speed(stop_at(t, 130)), (Speed::Dynamic, Some(70)));
-        assert_eq!(stop_speed(stop_at(t, 200)), (Speed::Dynamic, Some(168)));
-        assert_eq!(stop_speed(stop_at(t, 400)), (Speed::Dynamic, Some(168)));
-        // Every stop round trip.
-        for stop in 0..SPEED_STOPS {
-            let (sp, cap) = stop_speed(stop);
-            assert_eq!(speed_stop(sp, cap.unwrap_or(168)), stop);
+    fn speed_button_places() {
+        let b = speed_buttons(RECT { left: 100, top: 10, right: 402, bottom: 50 }, 2);
+        for (x, speed) in [(99, None), (100, Some(Speed::Fixed7)), (199, Some(Speed::Fixed7)), (200, Some(Speed::Fixed)), (299, Some(Speed::Fixed)), (300, Some(Speed::Max)), (399, Some(Speed::Max)), (402, None)] {
+            assert_eq!(speed_at(&b, x, 30), speed, "{x}");
         }
-        // Green at the left, red at the right.
-        let (l, r) = (speed_colour(0.0), speed_colour(1.0));
-        assert!(((l >> 8) & 0xFF) > (l & 0xFF) && ((r & 0xFF) > ((r >> 8) & 0xFF)), "{l:06X} {r:06X}");
+        assert_eq!(speed_at(&b, 150, 9), None);
+        assert_eq!(speed_at(&b, 150, 50), None);
+        // Not drawn yet: nothing to click.
+        assert_eq!(speed_at(&[RECT::default(); 3], 0, 0), None);
     }
 }
 

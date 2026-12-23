@@ -17,10 +17,8 @@ pub struct Session {
     reference: Option<(Vec<machine::snapref::RefFile>, Vec<u8>)>,
     /// The WHDLoad run (first) and the WHDLoad folder's others (see `start`).
     whdloads: Vec<Vec<u8>>,
-    /// Fast: the CPU runs as fast as this PC allows (see `frame`).
-    faster: bool,
-    /// Dynamic's top speed (sixteenths of 28 MHz, as machine::Machine::cpu_speed).
-    cap: u32,
+    /// Running at Max (see `set_speed`).
+    max: bool,
     /// The keys that work the joystick (see `key`).
     pub controls: crate::controls::Controls,
 }
@@ -84,43 +82,31 @@ impl Session {
             m.bus.floppy.load(machine::floppies::load(&game.floppies)?);
             None
         };
-        Ok(Session { m, game: game.clone(), disk, swaps_seen: 0, input: Input::default(), reference: None, whdloads: whdloads.to_vec(), faster: false, cap: machine::FASTER_MAX, controls: Default::default() })
+        Ok(Session { m, game: game.clone(), disk, swaps_seen: 0, input: Input::default(), reference: None, whdloads: whdloads.to_vec(), max: false, controls: Default::default() })
     }
 
-    /// The game's speed, at the start or while it runs: Fixed a stock A1200 (14 MHz
-    /// 68020, its memory as slow as chip RAM), Dynamic a 68030 from 56 MHz up to 168 MHz,
-    /// as fast as this PC keeps up with. Both have the same memory, so it can change at
-    /// any time.
+    /// The game's speed, at the start or while it runs: Fixed an A500 (7 MHz) or a stock
+    /// A1200 (14 MHz 68020, its memory as slow as chip RAM), Max a 68030 from 56 MHz up, as
+    /// fast as this PC keeps up with, with a quicker way to chip RAM. All have the same
+    /// memory, so it can change at any time.
     pub fn set_speed(&mut self, speed: crate::config::Speed) {
         use crate::config::Speed;
-        self.faster = speed == Speed::Dynamic;
-        self.m.set_stock(speed != Speed::Dynamic);
+        self.max = speed == Speed::Max;
+        self.m.set_stock(!self.max);
+        self.m.set_quick_bus(self.max);
         self.m.narrow_bus = speed == Speed::Fixed7;
         self.m.cpu_speed = match speed {
             Speed::Fixed7 => machine::CPU_SPEED_A500,
             Speed::Fixed => machine::CPU_SPEED_SLOW,
-            Speed::Dynamic => machine::CPU_SPEED,
+            Speed::Max => machine::CPU_SPEED,
         };
-    }
-
-    /// Dynamic's top speed, in MHz (from config::DYNAMIC_MIN_MHZ to DYNAMIC_MAX_MHZ): a
-    /// lower one takes effect at once.
-    pub fn set_cap(&mut self, mhz: u32) {
-        self.cap = (mhz * machine::CPU_SPEED / 56).clamp(machine::CPU_SPEED, machine::FASTER_MAX);
-        if self.faster {
-            self.m.cpu_speed = self.m.cpu_speed.min(self.cap);
-        }
     }
 
     /// Run one PAL frame. Returns the audio produced (48 kHz stereo, interleaved).
     pub fn frame(&mut self, audio: &mut Vec<i16>) {
         self.apply_joystick();
-        if self.faster {
-            // As fast as this PC keeps up with, up to the game's top speed (see
-            // machine::faster_speed).
-            let t0 = std::time::Instant::now();
-            self.m.run_frame();
-            self.m.cpu_speed = machine::faster_speed(self.m.cpu_speed, t0.elapsed().as_secs_f64(), self.cap);
+        if self.max {
+            self.m.run_frame_max(machine::MAX_BUDGET);
         } else {
             self.m.run_frame();
         }

@@ -18,6 +18,7 @@ mod cpu;
 mod decode;
 pub mod disasm;
 mod ea;
+mod fast;
 mod ops;
 mod size;
 

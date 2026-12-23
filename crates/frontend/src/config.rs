@@ -31,10 +31,8 @@ pub struct Config {
     /// width, height, including its frame).
     pub windowed: bool,
     pub window: Option<[i32; 4]>,
-    /// The CPU speed, for every game: Fixed, or Dynamic up to `cap`.
+    /// The CPU speed, for every game.
     pub speed: Speed,
-    /// Dynamic's top speed (MHz): at first the lowest, 56.
-    pub cap: u32,
     /// The controls in use: the current profile's (see `profiles`).
     pub controls: crate::controls::Controls,
     /// Named sets of controls to switch between in the Controls menu (a pinball game's
@@ -44,38 +42,31 @@ pub struct Config {
     pub profile: usize,
 }
 
-/// How fast a game's CPU runs, chosen per game in the list.
+/// How fast the CPU runs, for every game.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Speed {
     /// An A500's speed: 7 MHz 68000 on a 16-bit bus, memory as slow as chip RAM.
     Fixed7,
     /// A stock A1200's speed: 14 MHz 68020, memory as slow as chip RAM.
     Fixed,
-    /// From 56 MHz up to 168 MHz, as fast as the PC keeps up with.
+    /// From 56 MHz up, as fast as the PC keeps up with (see `Machine::run_frame_max`).
     #[default]
-    Dynamic,
+    Max,
 }
 
-/// Dynamic's top speed, chosen per game with its slider: 56 to 168 MHz in
-/// steps of 14 (56 holds it at 56 MHz, where Dynamic starts).
-pub const DYNAMIC_MIN_MHZ: u32 = 56;
-pub const DYNAMIC_MAX_MHZ: u32 = 168;
-pub const DYNAMIC_STEP_MHZ: u32 = 14;
-
 impl Speed {
-
     pub fn name(self) -> &'static str {
         match self {
             Speed::Fixed7 => "Fixed7",
             Speed::Fixed => "Fixed",
-            Speed::Dynamic => "Dynamic",
+            Speed::Max => "Max",
         }
     }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { roms: None, whdload: None, games: None, floppies: None, cleared: Vec::new(), last_folder: None, whdload_options: false, volume: 75, windowed: false, window: None, speed: Speed::Dynamic, cap: DYNAMIC_MIN_MHZ, controls: Default::default(), profiles: vec![("Default".to_string(), Default::default()), ("WASD".to_string(), crate::controls::Controls::wasd())], profile: 0 }
+        Config { roms: None, whdload: None, games: None, floppies: None, cleared: Vec::new(), last_folder: None, whdload_options: false, volume: 75, windowed: false, window: None, speed: Speed::Max, controls: Default::default(), profiles: vec![("Default".to_string(), Default::default()), ("WASD".to_string(), crate::controls::Controls::wasd())], profile: 0 }
     }
 }
 
@@ -152,19 +143,14 @@ impl Config {
                 "floppies" => c.floppies = Some(PathBuf::from(v)),
                 "last_folder" => c.last_folder = Some(PathBuf::from(v)),
                 "whdload" => c.whdload = Some(PathBuf::from(v)),
-                // "speed=fixed7", "speed=fixed" or "speed=dynamic". (Per game before, "speed=Folder:fixed":
-                // those lines are passed over.)
+                // "speed=fixed7", "speed=fixed" or "speed=max". (Max was "dynamic" before, with
+                // a top speed in "speed_cap=112", passed over now. Per game before that,
+                // "speed=Folder:fixed": passed over too.)
                 "speed" if !v.contains(':') => {
                     c.speed = match v.trim().to_ascii_lowercase().as_str() {
                         "fixed7" => Speed::Fixed7,
                         "fixed" => Speed::Fixed,
-                        _ => Speed::Dynamic,
-                    }
-                }
-                // Dynamic's top speed: "speed_cap=112" (per game before, passed over too).
-                "speed_cap" if !v.contains(':') => {
-                    if let Ok(m) = v.trim().parse::<u32>() {
-                        c.cap = Config::snap_cap(m);
+                        _ => Speed::Max,
                     }
                 }
                 "joy_keys" => {
@@ -277,19 +263,7 @@ impl Config {
             .iter()
             .map(|(name, c)| format!("profile={name};{};{};{}\n", c.keys_text(), c.buttons_text(), c.amiga_text()))
             .collect::<String>()
-            + &format!("speed={}\nspeed_cap={}\n", self.speed.name().to_ascii_lowercase(), self.cap)
-    }
-
-    /// Set Dynamic's top speed (snapped to the 14 MHz steps): the value set.
-    pub fn set_cap(&mut self, mhz: u32) -> u32 {
-        self.cap = Config::snap_cap(mhz);
-        self.cap
-    }
-
-    /// The nearest top speed on the 14 MHz steps, from 56 to 168 MHz.
-    fn snap_cap(m: u32) -> u32 {
-        let m = m.clamp(DYNAMIC_MIN_MHZ, DYNAMIC_MAX_MHZ);
-        DYNAMIC_MIN_MHZ + (m - DYNAMIC_MIN_MHZ + DYNAMIC_STEP_MHZ / 2) / DYNAMIC_STEP_MHZ * DYNAMIC_STEP_MHZ
+            + &format!("speed={}\n", self.speed.name().to_ascii_lowercase())
     }
 
     pub fn load(dir: &Path) -> Config {
@@ -402,32 +376,21 @@ mod tests {
 
     #[test]
     fn round_trip_and_old_settings() {
-        let c = Config { roms: Some("C:\\Amiga\\ROMs".into()), whdload: Some("C:\\Amiga\\WHDLoad".into()), games: Some("D:\\Games".into()), floppies: Some("D:\\Floppies".into()), cleared: vec!["roms".into()], last_folder: Some("D:\\Floppies".into()), whdload_options: true, volume: 35, windowed: true, window: Some([-10, 20, 1280, 760]), speed: Speed::Fixed, cap: 112, controls: crate::controls::Controls { keys: [0xE048, 0xE050, 0xE04B, 0xE04D, 0x1D, 0x38], amiga: vec![(0x40, vec![crate::controls::Input::Key(0x39), crate::controls::Input::Button(0x8000)]), (0x20, vec![])], ..Default::default() }, profiles: Vec::new(), profile: 0 };
+        let c = Config { roms: Some("C:\\Amiga\\ROMs".into()), whdload: Some("C:\\Amiga\\WHDLoad".into()), games: Some("D:\\Games".into()), floppies: Some("D:\\Floppies".into()), cleared: vec!["roms".into()], last_folder: Some("D:\\Floppies".into()), whdload_options: true, volume: 35, windowed: true, window: Some([-10, 20, 1280, 760]), speed: Speed::Fixed, controls: crate::controls::Controls { keys: [0xE048, 0xE050, 0xE04B, 0xE04D, 0x1D, 0x38], amiga: vec![(0x40, vec![crate::controls::Input::Key(0x39), crate::controls::Input::Button(0x8000)]), (0x20, vec![])], ..Default::default() }, profiles: Vec::new(), profile: 0 };
         let mut c = c;
         c.profiles = vec![("Default".to_string(), c.controls.clone())];
         assert_eq!(Config::parse(&c.to_text()), c);
         let old = Config::parse("kickstart=/amiga/roms/kick31.rom\nblizzard=/amiga/roms/bz.rom\n");
         assert_eq!(old.roms, Some(PathBuf::from("/amiga/roms")));
         assert_eq!(Config::parse("volume=80\n").volume, 75, "the old default doesn't carry over");
-        // Speeds set per game before are passed over: Dynamic up to 56 MHz, as at first.
+        // Speeds set per game before are passed over: Max, as at first. Dynamic, with any
+        // top speed, is Max now.
         assert_eq!(Config::parse("speed=fixed7\n").speed, Speed::Fixed7);
         assert_eq!(Config::parse(&Config { speed: Speed::Fixed7, ..Default::default() }.to_text()).speed, Speed::Fixed7);
         let old = Config::parse("speed=Zool:fixed\nspeed_cap=AB3D2:112\nfaster=Doom\n");
-        assert_eq!((old.speed, old.cap), (Speed::Dynamic, 56));
-    }
-
-    /// Dynamic's top speed moves in 14 MHz steps from 56 to 168.
-    #[test]
-    fn dynamic_top_speed_steps() {
-        let mut c = Config::default();
-        assert_eq!(c.cap, 56, "up to 56 MHz at first");
-        assert_eq!(c.set_cap(200), 168, "no higher");
-        assert_eq!(c.set_cap(154), 154);
-        assert_eq!(c.set_cap(10), 56, "no lower");
-        assert_eq!(Config::parse(&c.to_text()).cap, 56);
-        // Off the steps: the nearest step.
-        assert_eq!(c.set_cap(100), 98);
-        assert_eq!(Config::parse("speed_cap=100\n").cap, 98);
+        assert_eq!(old.speed, Speed::Max);
+        assert_eq!(Config::parse("speed=dynamic\nspeed_cap=112\n").speed, Speed::Max);
+        assert_eq!(Config::parse("speed=max\n").speed, Speed::Max);
     }
 
     #[test]

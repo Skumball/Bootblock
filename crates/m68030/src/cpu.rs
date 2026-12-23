@@ -1,5 +1,5 @@
 use crate::cache::{ICache, CACR_CEI, CACR_CI, CACR_EI, CACR_FI, CACR_MASK};
-use crate::decode::{build_table, Op};
+use crate::fast;
 use crate::vector;
 use crate::Bus;
 
@@ -28,6 +28,41 @@ pub struct MmuRegs {
     pub tt0: u32,
     pub tt1: u32,
     pub mmusr: u16,
+}
+
+/// The one-longword prefetch buffer.
+#[derive(Clone, Copy)]
+struct Prefetch {
+    /// Its address, or odd when it's empty.
+    addr: u32,
+    data: u32,
+}
+
+const EMPTY: u32 = 1;
+
+impl Default for Prefetch {
+    fn default() -> Self {
+        Prefetch { addr: EMPTY, data: 0 }
+    }
+}
+
+/// In snapshots, an address, the longword and whether it's there.
+impl snap::Snap for Prefetch {
+    fn save(&self, w: &mut snap::Writer) {
+        (self.addr & !EMPTY).save(w);
+        self.data.save(w);
+        (self.addr & EMPTY == 0).save(w);
+    }
+    fn load(&mut self, r: &mut snap::Reader) -> snap::Result<()> {
+        let mut valid = false;
+        self.addr.load(r)?;
+        self.data.load(r)?;
+        valid.load(r)?;
+        if !valid {
+            self.addr = EMPTY;
+        }
+        Ok(())
+    }
 }
 
 pub struct Cpu {
@@ -81,11 +116,14 @@ pub struct Cpu {
     in_exception: bool,
 
     icache: ICache,
-    pf_addr: u32,
-    pf_data: u32,
-    pf_valid: bool,
+    prefetch: Prefetch,
 
-    table: Box<[Op]>,
+    /// Set whenever `step` may have more to do than run the next instruction: an
+    /// interrupt to take, a trace, or a stopped or halted CPU. See `step_other`.
+    pub(crate) attention: bool,
+
+    /// Each opcode's handler (see `fast`).
+    table: Box<[u16; 0x10000]>,
 }
 
 impl Default for Cpu {
@@ -133,10 +171,9 @@ impl Cpu {
             exception_taken: false,
             in_exception: false,
             icache: ICache::default(),
-            pf_addr: 0,
-            pf_data: 0,
-            pf_valid: false,
-            table: build_table(),
+            prefetch: Prefetch::default(),
+            attention: true,
+            table: fast::build_table(),
         }
     }
 
@@ -153,7 +190,8 @@ impl Cpu {
         self.caar = 0;
         self.mmu = MmuRegs::default();
         self.icache.invalidate_all();
-        self.pf_valid = false;
+        self.prefetch.addr = EMPTY;
+        self.attention = true;
         self.stopped = false;
         self.halted = false;
         self.nmi_pending = false;
@@ -176,6 +214,13 @@ impl Cpu {
         self.z = v & 0x04 != 0;
         self.v = v & 0x02 != 0;
         self.c = v & 0x01 != 0;
+    }
+
+    /// The CPU may be stopped or halted (or have an interrupt or trace to take): only then
+    /// need `stopped` and `halted` be looked at.
+    #[inline(always)]
+    pub fn attention(&self) -> bool {
+        self.attention
     }
 
     /// Address of the instruction last executed.
@@ -202,6 +247,7 @@ impl Cpu {
         self.int_mask = ((v >> 8) & 7) as u8;
         self.set_ccr(v);
         self.load_sp();
+        self.attention = true;
     }
 
     fn save_sp(&mut self) {
@@ -250,16 +296,13 @@ impl Cpu {
         }
         self.prev_ipl = level;
         self.ipl = level;
+        self.attention = true;
     }
 
-    fn check_interrupt<B: Bus>(&mut self, bus: &mut B) -> bool {
-        let level = if self.nmi_pending {
-            7
-        } else if self.ipl > self.int_mask {
-            self.ipl
-        } else {
-            return false;
-        };
+    /// Take the interrupt waiting: one above the mask, or a level 7 (always taken).
+    #[inline(never)]
+    fn interrupt<B: Bus>(&mut self, bus: &mut B) {
+        let level = if self.nmi_pending { 7 } else { self.ipl };
         self.nmi_pending = false;
         let vec = bus.int_ack(level);
         let old_sr = self.sr();
@@ -282,7 +325,6 @@ impl Cpu {
         self.set_pc(new_pc);
         self.cycles += 24;
         self.stopped = false;
-        true
     }
 
     fn switch_to_supervisor(&mut self) {
@@ -336,6 +378,7 @@ impl Cpu {
         if new_pc & 1 != 0 {
             // Odd vector: the real CPU takes an address error, which would itself fail.
             self.halted = true;
+            self.attention = true;
         }
     }
 
@@ -343,6 +386,7 @@ impl Cpu {
     pub(crate) fn exception0<B: Bus>(&mut self, bus: &mut B, vec: u8, pc: u32) {
         if self.in_exception {
             self.halted = true;
+            self.attention = true;
             return;
         }
         self.in_exception = true;
@@ -407,33 +451,33 @@ impl Cpu {
 
     // ---------------------------------------------------------------- memory helpers
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read8<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
         bus.read8(addr, &mut self.cycles)
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read16<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
         bus.read16(addr, &mut self.cycles)
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read32<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
         bus.read32(addr, &mut self.cycles)
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn write8<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u8) {
         if B::COHERENT_CODE {
             self.icache.snoop(addr, 1);
         }
         bus.write8(addr, v, &mut self.cycles)
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn write16<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u16) {
         if B::COHERENT_CODE {
             self.icache.snoop(addr, 2);
         }
         bus.write16(addr, v, &mut self.cycles)
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn write32<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u32) {
         if B::COHERENT_CODE {
             self.icache.snoop(addr, 4);
@@ -441,22 +485,26 @@ impl Cpu {
         bus.write32(addr, v, &mut self.cycles)
     }
 
+    #[inline(always)]
     pub(crate) fn push16<B: Bus>(&mut self, bus: &mut B, v: u16) {
         self.a[7] = self.a[7].wrapping_sub(2);
         let sp = self.a[7];
         self.write16(bus, sp, v);
     }
+    #[inline(always)]
     pub(crate) fn push32<B: Bus>(&mut self, bus: &mut B, v: u32) {
         self.a[7] = self.a[7].wrapping_sub(4);
         let sp = self.a[7];
         self.write32(bus, sp, v);
     }
+    #[inline(always)]
     pub(crate) fn pop16<B: Bus>(&mut self, bus: &mut B) -> u16 {
         let sp = self.a[7];
         let v = self.read16(bus, sp);
         self.a[7] = sp.wrapping_add(2);
         v
     }
+    #[inline(always)]
     pub(crate) fn pop32<B: Bus>(&mut self, bus: &mut B) -> u32 {
         let sp = self.a[7];
         let v = self.read32(bus, sp);
@@ -467,18 +515,15 @@ impl Cpu {
     // ---------------------------------------------------------------- instruction stream
 
     /// Change of flow: discard the prefetch buffer.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn set_pc(&mut self, pc: u32) {
         self.pc = pc;
-        self.pf_valid = false;
+        self.prefetch.addr = EMPTY;
     }
 
-    fn fetch_long_aligned<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
+    #[inline(never)]
+    fn fetch_long_missed<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
         if self.cacr & CACR_EI != 0 {
-            if let Some(v) = self.icache.lookup(addr, self.s) {
-                self.cycles += 1;
-                return v;
-            }
             let v = bus.fetch32(addr, &mut self.cycles);
             if self.cacr & CACR_FI == 0 {
                 self.icache.fill(addr, self.s, v);
@@ -489,20 +534,31 @@ impl Cpu {
         }
     }
 
-    #[inline]
+    /// Fetch the longword at `la` into the prefetch buffer.
+    #[inline(always)]
+    fn fill_prefetch<B: Bus>(&mut self, bus: &mut B, la: u32) {
+        self.prefetch.data = match self.icache.lookup(la, self.s) {
+            Some(v) if self.cacr & CACR_EI != 0 => {
+                self.cycles += 1;
+                v
+            }
+            _ => self.fetch_long_missed(bus, la),
+        };
+        self.prefetch.addr = la;
+    }
+
+    #[inline(always)]
     pub(crate) fn fetch16<B: Bus>(&mut self, bus: &mut B) -> u16 {
         let la = self.pc & !3;
-        if !(self.pf_valid && self.pf_addr == la) {
-            self.pf_data = self.fetch_long_aligned(bus, la);
-            self.pf_addr = la;
-            self.pf_valid = true;
+        if self.prefetch.addr != la {
+            self.fill_prefetch(bus, la);
         }
-        let w = if self.pc & 2 == 0 { (self.pf_data >> 16) as u16 } else { self.pf_data as u16 };
+        let w = (self.prefetch.data >> (16 - 8 * (self.pc & 2))) as u16;
         self.pc = self.pc.wrapping_add(2);
         w
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn fetch32<B: Bus>(&mut self, bus: &mut B) -> u32 {
         let hi = self.fetch16(bus) as u32;
         let lo = self.fetch16(bus) as u32;
@@ -522,35 +578,53 @@ impl Cpu {
     // ---------------------------------------------------------------- execution
 
     /// Execute one instruction (or take one pending exception).
+    #[inline(always)]
     pub fn step<B: Bus>(&mut self, bus: &mut B) {
+        if self.attention as u32 | self.pc & 1 != 0 {
+            return self.step_other(bus);
+        }
+        self.step_instruction(bus);
+    }
+
+    /// `step` when there may be more to do than run an instruction.
+    #[inline(never)]
+    fn step_other<B: Bus>(&mut self, bus: &mut B) {
+        self.step_special(bus);
+        self.attention = self.halted || self.stopped || self.t1 || self.nmi_pending || self.ipl > self.int_mask;
+    }
+
+    fn step_special<B: Bus>(&mut self, bus: &mut B) {
         if self.halted {
             self.cycles += 4;
-            return;
-        }
-        if self.check_interrupt(bus) {
-            return;
-        }
-        if self.stopped {
+        } else if self.nmi_pending || self.ipl > self.int_mask {
+            self.interrupt(bus);
+        } else if self.stopped {
             self.cycles += 4;
-            return;
+        } else {
+            let tracing = self.t1;
+            if self.pc & 1 != 0 {
+                self.instr_pc = self.pc;
+                self.exception_taken = false;
+                let pc = self.pc;
+                self.address_error(bus, pc);
+                return;
+            }
+            self.step_instruction(bus);
+            if tracing && !self.exception_taken {
+                self.exception2(bus, vector::TRACE);
+            }
         }
-        let tracing = self.t1;
+    }
+
+    #[inline(always)]
+    fn step_instruction<B: Bus>(&mut self, bus: &mut B) {
         self.instr_pc = self.pc;
         self.exception_taken = false;
-        if self.pc & 1 != 0 {
-            let pc = self.pc;
-            self.address_error(bus, pc);
-            return;
-        }
         let op = self.fetch16(bus);
         self.opcode = op;
         self.cycles += 2;
-        let kind = self.table[op as usize];
-        self.execute(bus, kind, op);
+        fast::get::<B>(self.table[op as usize])(self, bus, op);
         self.instructions += 1;
-        if tracing && !self.exception_taken {
-            self.exception2(bus, vector::TRACE);
-        }
     }
 
     /// Run until at least `target` cycles have elapsed. Returns immediately while stopped
@@ -597,6 +671,7 @@ impl Cpu {
     }
 
     /// True if the condition code `cc` (0..15) is satisfied.
+    #[inline(always)]
     pub(crate) fn cond(&self, cc: u16) -> bool {
         match cc & 15 {
             0 => true,
@@ -624,5 +699,5 @@ snap::fields!(MmuRegs { tc, srp, crp, tt0, tt1, mmusr });
 snap::fields!(Cpu {
     d, a, pc, t1, t0, s, m, int_mask, x, n, z, v, c, usp, isp, msp, vbr, sfc, dfc, cacr, caar, mmu,
     cycles, instructions, stopped, halted, ipl, prev_ipl, nmi_pending, instr_pc, opcode,
-    exception_taken, in_exception, icache, pf_addr, pf_data, pf_valid,
+    exception_taken, in_exception, icache, prefetch,
 });

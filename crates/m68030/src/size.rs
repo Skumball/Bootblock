@@ -6,7 +6,7 @@ pub enum Size {
 }
 
 impl Size {
-    #[inline]
+    #[inline(always)]
     pub fn bytes(self) -> u32 {
         match self {
             Size::Byte => 1,
@@ -14,7 +14,7 @@ impl Size {
             Size::Long => 4,
         }
     }
-    #[inline]
+    #[inline(always)]
     pub fn mask(self) -> u32 {
         match self {
             Size::Byte => 0xFF,
@@ -22,7 +22,7 @@ impl Size {
             Size::Long => 0xFFFF_FFFF,
         }
     }
-    #[inline]
+    #[inline(always)]
     pub fn msb(self) -> u32 {
         match self {
             Size::Byte => 0x80,
@@ -30,12 +30,12 @@ impl Size {
             Size::Long => 0x8000_0000,
         }
     }
-    #[inline]
+    #[inline(always)]
     pub fn bits(self) -> u32 {
         self.bytes() * 8
     }
     /// Sign-extend the low bits of `v` to 32 bits.
-    #[inline]
+    #[inline(always)]
     pub fn sext(self, v: u32) -> u32 {
         match self {
             Size::Byte => v as u8 as i8 as i32 as u32,
@@ -44,7 +44,7 @@ impl Size {
         }
     }
     /// Standard two-bit size field (00 byte, 01 word, 10 long).
-    #[inline]
+    #[inline(always)]
     pub fn from_std(bits: u16) -> Option<Size> {
         match bits & 3 {
             0 => Some(Size::Byte),

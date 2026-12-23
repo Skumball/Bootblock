@@ -45,6 +45,12 @@ impl Intc {
         self.intreq |= bits & 0x7FFF;
     }
 
+    /// Both registers as one value, which `ipl` depends on (never u32::MAX).
+    #[inline(always)]
+    pub fn key(&self) -> u32 {
+        (self.intena as u32 & 0x7FFF) << 16 | self.intreq as u32
+    }
+
     /// Interrupt priority level presented to the CPU.
     pub fn ipl(&self) -> u8 {
         if self.intena & INTEN == 0 {

@@ -12,12 +12,12 @@ enum ShiftKind {
     Ro,
 }
 
-#[inline]
+#[inline(always)]
 fn std_size(op: u16) -> Size {
     Size::from_std(op >> 6).unwrap_or(Size::Long)
 }
 
-#[inline]
+#[inline(always)]
 fn dreg(op: u16) -> usize {
     ((op >> 9) & 7) as usize
 }
@@ -25,7 +25,7 @@ fn dreg(op: u16) -> usize {
 impl Cpu {
     // ---------------------------------------------------------------- flag helpers
 
-    #[inline]
+    #[inline(always)]
     fn flags_logic(&mut self, v: u32, size: Size) {
         let v = v & size.mask();
         self.n = v & size.msb() != 0;
@@ -35,6 +35,7 @@ impl Cpu {
     }
 
     /// d + s + x, setting X N Z V C. With `keep_z`, Z is only cleared (ADDX).
+    #[inline(always)]
     fn add_core(&mut self, s: u32, d: u32, x: bool, size: Size, keep_z: bool) -> u32 {
         let mask = size.mask();
         let (s, d) = (s & mask, d & mask);
@@ -55,6 +56,7 @@ impl Cpu {
     }
 
     /// d - s - x, setting N Z V C (and X when `set_x`). With `keep_z`, Z is only cleared.
+    #[inline(always)]
     fn sub_core(&mut self, s: u32, d: u32, x: bool, size: Size, keep_z: bool, set_x: bool) -> u32 {
         let mask = size.mask();
         let (s, d) = (s & mask, d & mask);
@@ -75,11 +77,12 @@ impl Cpu {
         r
     }
 
-    #[inline]
+    #[inline(always)]
     fn cmp_core(&mut self, s: u32, d: u32, size: Size) {
         self.sub_core(s, d, false, size, false, false);
     }
 
+    #[inline(always)]
     fn fetch_imm<B: Bus>(&mut self, bus: &mut B, size: Size) -> u32 {
         match size {
             Size::Byte => self.fetch16(bus) as u32 & 0xFF,
@@ -88,18 +91,19 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn set_dreg(&mut self, r: usize, size: Size, v: u32) {
         self.d[r] = (self.d[r] & !size.mask()) | (v & size.mask());
     }
 
     // ---------------------------------------------------------------- dispatch
 
+    #[inline(never)]
     pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
         match kind {
             Op::Illegal | Op::Bkpt => self.illegal(bus),
             Op::LineA => self.line_a(bus),
             Op::LineF => self.line_f(bus),
-
             Op::OriCcr | Op::AndiCcr | Op::EoriCcr => {
                 let imm = self.fetch16(bus) & 0x1F;
                 let ccr = self.ccr();
@@ -123,46 +127,10 @@ impl Cpu {
                 };
                 self.set_sr(v & 0xF71F);
             }
-
             Op::Movep => self.op_movep(bus, op),
-            Op::BitDyn => {
-                let bit = self.d[dreg(op)];
-                self.bit_op(bus, op, bit);
-            }
-            Op::BitImm => {
-                let bit = self.fetch16(bus) as u32 & 0xFF;
-                self.bit_op(bus, op, bit);
-            }
-            Op::Ori | Op::Andi | Op::Subi | Op::Addi | Op::Eori | Op::Cmpi => {
-                let size = std_size(op);
-                let imm = self.fetch_imm(bus, size);
-                let ea = self.ea(bus, op & 0x3F, size);
-                let d = self.read_ea(bus, ea, size);
-                let r = match kind {
-                    Op::Ori => {
-                        let r = d | imm;
-                        self.flags_logic(r, size);
-                        r
-                    }
-                    Op::Andi => {
-                        let r = d & imm;
-                        self.flags_logic(r, size);
-                        r
-                    }
-                    Op::Eori => {
-                        let r = d ^ imm;
-                        self.flags_logic(r, size);
-                        r
-                    }
-                    Op::Subi => self.sub_core(imm, d, false, size, false, true),
-                    Op::Addi => self.add_core(imm, d, false, size, false),
-                    _ => {
-                        self.cmp_core(imm, d, size);
-                        return;
-                    }
-                };
-                self.write_ea(bus, ea, size, r);
-            }
+            Op::BitDyn => self.x_bit_dyn(bus, kind, op),
+            Op::BitImm => self.x_bit_imm(bus, kind, op),
+            Op::Ori | Op::Andi | Op::Subi | Op::Addi | Op::Eori | Op::Cmpi => self.x_ori(bus, kind, op),
             Op::Cmp2Chk2 => self.op_cmp2(bus, op),
             Op::Cas => self.op_cas(bus, op),
             Op::Cas2 => self.op_cas2(bus, op),
@@ -186,27 +154,8 @@ impl Cpu {
                     }
                 }
             }
-
-            Op::Move => {
-                let size = match op >> 12 {
-                    1 => Size::Byte,
-                    3 => Size::Word,
-                    _ => Size::Long,
-                };
-                let src = self.ea(bus, op & 0x3F, size);
-                let v = self.read_ea(bus, src, size);
-                let dst_field = ((op >> 6) & 7) << 3 | ((op >> 9) & 7);
-                let dst = self.ea(bus, dst_field, size);
-                self.write_ea(bus, dst, size, v);
-                self.flags_logic(v, size);
-            }
-            Op::Movea => {
-                let size = if op >> 12 == 3 { Size::Word } else { Size::Long };
-                let src = self.ea(bus, op & 0x3F, size);
-                let v = self.read_ea(bus, src, size);
-                self.a[dreg(op)] = size.sext(v);
-            }
-
+            Op::Move => self.x_move(bus, kind, op),
+            Op::Movea => self.x_movea(bus, kind, op),
             Op::Reset => {
                 if !self.s {
                     return self.privilege_violation(bus);
@@ -217,7 +166,7 @@ impl Cpu {
                 bus.reset_devices(&mut self.cycles);
                 self.cycles += 518;
             }
-            Op::Nop => {}
+            Op::Nop => self.x_nop(bus, kind, op),
             Op::Stop => {
                 if !self.s {
                     return self.privilege_violation(bus);
@@ -225,6 +174,7 @@ impl Cpu {
                 let imm = self.fetch16(bus);
                 self.set_sr(imm & 0xF71F);
                 self.stopped = true;
+                self.attention = true;
             }
             Op::Rte => {
                 if !self.s {
@@ -238,10 +188,7 @@ impl Cpu {
                 self.a[7] = self.a[7].wrapping_add(disp);
                 self.set_pc(pc);
             }
-            Op::Rts => {
-                let pc = self.pop32(bus);
-                self.set_pc(pc);
-            }
+            Op::Rts => self.x_rts(bus, kind, op),
             Op::Trapv => {
                 if self.v {
                     self.exception2(bus, vector::TRAPCC);
@@ -258,27 +205,8 @@ impl Cpu {
                 let pc = self.pc;
                 self.exception0(bus, vector::TRAP_BASE + (op & 15) as u8, pc);
             }
-            Op::LinkW | Op::LinkL => {
-                let r = (op & 7) as usize;
-                let disp = if kind == Op::LinkW {
-                    self.fetch16(bus) as i16 as i32 as u32
-                } else {
-                    self.fetch32(bus)
-                };
-                self.a[7] = self.a[7].wrapping_sub(4);
-                let sp = self.a[7];
-                let v = self.a[r];
-                self.write32(bus, sp, v);
-                self.a[r] = sp;
-                self.a[7] = self.a[7].wrapping_add(disp);
-            }
-            Op::Unlk => {
-                let r = (op & 7) as usize;
-                let addr = self.a[r];
-                let v = self.read32(bus, addr);
-                self.a[7] = addr.wrapping_add(4);
-                self.a[r] = v;
-            }
+            Op::LinkW | Op::LinkL => self.x_link_w(bus, kind, op),
+            Op::Unlk => self.x_unlk(bus, kind, op),
             Op::MoveToUsp | Op::MoveFromUsp => {
                 if !self.s {
                     return self.privilege_violation(bus);
@@ -290,40 +218,14 @@ impl Cpu {
                     self.a[r] = self.usp;
                 }
             }
-            Op::Jsr => {
-                let addr = self.ea_addr(bus, op & 0x3F);
-                let ret = self.pc;
-                self.push32(bus, ret);
-                self.set_pc(addr);
-            }
-            Op::Jmp => {
-                let addr = self.ea_addr(bus, op & 0x3F);
-                self.set_pc(addr);
-            }
-            Op::Swap => {
-                let r = (op & 7) as usize;
-                self.d[r] = self.d[r].rotate_left(16);
-                let v = self.d[r];
-                self.flags_logic(v, Size::Long);
-            }
-            Op::Pea => {
-                let addr = self.ea_addr(bus, op & 0x3F);
-                self.push32(bus, addr);
-            }
-            Op::ExtW => {
-                let r = (op & 7) as usize;
-                let v = Size::Byte.sext(self.d[r]);
-                self.set_dreg(r, Size::Word, v);
-                self.flags_logic(v, Size::Word);
-            }
-            Op::ExtL | Op::ExtbL => {
-                let r = (op & 7) as usize;
-                let v = if kind == Op::ExtL { Size::Word.sext(self.d[r]) } else { Size::Byte.sext(self.d[r]) };
-                self.d[r] = v;
-                self.flags_logic(v, Size::Long);
-            }
-            Op::MovemToMem => self.op_movem_to_mem(bus, op),
-            Op::MovemFromMem => self.op_movem_from_mem(bus, op),
+            Op::Jsr => self.x_jsr(bus, kind, op),
+            Op::Jmp => self.x_jmp(bus, kind, op),
+            Op::Swap => self.x_swap(bus, kind, op),
+            Op::Pea => self.x_pea(bus, kind, op),
+            Op::ExtW => self.x_ext_w(bus, kind, op),
+            Op::ExtL | Op::ExtbL => self.x_ext_l(bus, kind, op),
+            Op::MovemToMem => self.x_movem_to_mem(bus, kind, op),
+            Op::MovemFromMem => self.x_movem_from_mem(bus, kind, op),
             Op::Nbcd => {
                 let ea = self.ea(bus, op & 0x3F, Size::Byte);
                 let d = self.read_ea(bus, ea, Size::Byte);
@@ -331,7 +233,7 @@ impl Cpu {
                     self.write_ea(bus, ea, Size::Byte, r);
                 }
             }
-            Op::MulL => self.op_mul_l(bus, op),
+            Op::MulL => self.x_mul_l(bus, kind, op),
             Op::DivL => self.op_div_l(bus, op),
             Op::MoveFromSr => {
                 if !self.s {
@@ -359,46 +261,16 @@ impl Cpu {
                 let v = self.read_ea(bus, ea, Size::Word);
                 self.set_sr(v as u16 & 0xF71F);
             }
-            Op::Negx | Op::Neg | Op::Not => {
-                let size = std_size(op);
-                let ea = self.ea(bus, op & 0x3F, size);
-                let d = self.read_ea(bus, ea, size);
-                let r = match kind {
-                    Op::Negx => {
-                        let x = self.x;
-                        self.sub_core(d, 0, x, size, true, true)
-                    }
-                    Op::Neg => self.sub_core(d, 0, false, size, false, true),
-                    _ => {
-                        let r = !d;
-                        self.flags_logic(r, size);
-                        r
-                    }
-                };
-                self.write_ea(bus, ea, size, r);
-            }
-            Op::Clr => {
-                let size = std_size(op);
-                let ea = self.ea(bus, op & 0x3F, size);
-                self.write_ea(bus, ea, size, 0);
-                self.flags_logic(0, size);
-            }
-            Op::Tst => {
-                let size = std_size(op);
-                let ea = self.ea(bus, op & 0x3F, size);
-                let v = self.read_ea(bus, ea, size);
-                self.flags_logic(v, size);
-            }
+            Op::Negx | Op::Neg | Op::Not => self.x_negx(bus, kind, op),
+            Op::Clr => self.x_clr(bus, kind, op),
+            Op::Tst => self.x_tst(bus, kind, op),
             Op::Tas => {
                 let ea = self.ea(bus, op & 0x3F, Size::Byte);
                 let v = self.read_ea(bus, ea, Size::Byte);
                 self.flags_logic(v, Size::Byte);
                 self.write_ea(bus, ea, Size::Byte, v | 0x80);
             }
-            Op::Lea => {
-                let addr = self.ea_addr(bus, op & 0x3F);
-                self.a[dreg(op)] = addr;
-            }
+            Op::Lea => self.x_lea(bus, kind, op),
             Op::Chk => {
                 let size = if op & 0x80 != 0 { Size::Word } else { Size::Long };
                 let ea = self.ea(bus, op & 0x3F, size);
@@ -415,48 +287,9 @@ impl Cpu {
                     self.exception2(bus, vector::CHK);
                 }
             }
-
-            Op::Addq | Op::Subq => {
-                let data = match (op >> 9) & 7 {
-                    0 => 8,
-                    n => n as u32,
-                };
-                if (op >> 3) & 7 == 1 {
-                    let r = (op & 7) as usize;
-                    self.a[r] = if kind == Op::Addq {
-                        self.a[r].wrapping_add(data)
-                    } else {
-                        self.a[r].wrapping_sub(data)
-                    };
-                    return;
-                }
-                let size = std_size(op);
-                let ea = self.ea(bus, op & 0x3F, size);
-                let d = self.read_ea(bus, ea, size);
-                let r = if kind == Op::Addq {
-                    self.add_core(data, d, false, size, false)
-                } else {
-                    self.sub_core(data, d, false, size, false, true)
-                };
-                self.write_ea(bus, ea, size, r);
-            }
-            Op::Scc => {
-                let ea = self.ea(bus, op & 0x3F, Size::Byte);
-                let v = if self.cond(op >> 8) { 0xFF } else { 0 };
-                self.write_ea(bus, ea, Size::Byte, v);
-            }
-            Op::Dbcc => {
-                let r = (op & 7) as usize;
-                let base = self.pc;
-                let disp = self.fetch16(bus) as i16 as i32 as u32;
-                if !self.cond(op >> 8) {
-                    let w = (self.d[r] as u16).wrapping_sub(1);
-                    self.d[r] = (self.d[r] & 0xFFFF_0000) | w as u32;
-                    if w != 0xFFFF {
-                        self.set_pc(base.wrapping_add(disp));
-                    }
-                }
-            }
+            Op::Addq | Op::Subq => self.x_addq(bus, kind, op),
+            Op::Scc => self.x_scc(bus, kind, op),
+            Op::Dbcc => self.x_dbcc(bus, kind, op),
             Op::Trapcc => {
                 match op & 7 {
                     2 => {
@@ -471,43 +304,10 @@ impl Cpu {
                     self.exception2(bus, vector::TRAPCC);
                 }
             }
-            Op::Bcc => {
-                let cc = (op >> 8) & 15;
-                let base = self.pc;
-                let disp = match op & 0xFF {
-                    0 => self.fetch16(bus) as i16 as i32 as u32,
-                    0xFF => self.fetch32(bus),
-                    d => d as u8 as i8 as i32 as u32,
-                };
-                if cc == 1 {
-                    let ret = self.pc;
-                    self.push32(bus, ret);
-                    self.set_pc(base.wrapping_add(disp));
-                } else if self.cond(cc) {
-                    self.set_pc(base.wrapping_add(disp));
-                    self.cycles += 2;
-                }
-            }
-            Op::Moveq => {
-                let v = op as u8 as i8 as i32 as u32;
-                self.d[dreg(op)] = v;
-                self.flags_logic(v, Size::Long);
-            }
-
-            Op::DivuW | Op::DivsW => self.op_div_w(bus, op, kind == Op::DivsW),
-            Op::MuluW | Op::MulsW => {
-                let ea = self.ea(bus, op & 0x3F, Size::Word);
-                let s = self.read_ea(bus, ea, Size::Word);
-                let r = dreg(op);
-                let v = if kind == Op::MulsW {
-                    (s as u16 as i16 as i32).wrapping_mul(self.d[r] as u16 as i16 as i32) as u32
-                } else {
-                    s.wrapping_mul(self.d[r] & 0xFFFF)
-                };
-                self.d[r] = v;
-                self.flags_logic(v, Size::Long);
-                self.cycles += 26;
-            }
+            Op::Bcc => self.x_bcc(bus, kind, op),
+            Op::Moveq => self.x_moveq(bus, kind, op),
+            Op::DivuW | Op::DivsW => self.x_divu_w(bus, kind, op),
+            Op::MuluW | Op::MulsW => self.x_mulu_w(bus, kind, op),
             Op::Abcd | Op::Sbcd => {
                 let rx = dreg(op);
                 let ry = (op & 7) as usize;
@@ -563,110 +363,13 @@ impl Cpu {
                     self.write_ea(bus, d2, Size::Byte, (r >> 8) & 0xFF);
                 }
             }
-            Op::Or | Op::And | Op::Eor => {
-                let size = std_size(op);
-                let r = dreg(op);
-                let ea = self.ea(bus, op & 0x3F, size);
-                let s = self.read_ea(bus, ea, size);
-                let v = match kind {
-                    Op::Or => s | self.d[r],
-                    Op::And => s & self.d[r],
-                    _ => s ^ self.d[r],
-                };
-                self.flags_logic(v, size);
-                if kind != Op::Eor && op & 0x100 == 0 {
-                    self.set_dreg(r, size, v);
-                } else {
-                    self.write_ea(bus, ea, size, v);
-                }
-            }
-            Op::Add | Op::Sub => {
-                let size = std_size(op);
-                let r = dreg(op);
-                let ea = self.ea(bus, op & 0x3F, size);
-                let e = self.read_ea(bus, ea, size);
-                let dn = self.d[r];
-                if op & 0x100 == 0 {
-                    let v = if kind == Op::Add {
-                        self.add_core(e, dn, false, size, false)
-                    } else {
-                        self.sub_core(e, dn, false, size, false, true)
-                    };
-                    self.set_dreg(r, size, v);
-                } else {
-                    let v = if kind == Op::Add {
-                        self.add_core(dn, e, false, size, false)
-                    } else {
-                        self.sub_core(dn, e, false, size, false, true)
-                    };
-                    self.write_ea(bus, ea, size, v);
-                }
-            }
-            Op::Adda | Op::Suba | Op::Cmpa => {
-                let size = if op & 0x100 != 0 { Size::Long } else { Size::Word };
-                let ea = self.ea(bus, op & 0x3F, size);
-                let s = size.sext(self.read_ea(bus, ea, size));
-                let r = dreg(op);
-                match kind {
-                    Op::Adda => self.a[r] = self.a[r].wrapping_add(s),
-                    Op::Suba => self.a[r] = self.a[r].wrapping_sub(s),
-                    _ => {
-                        let d = self.a[r];
-                        self.cmp_core(s, d, Size::Long);
-                    }
-                }
-            }
-            Op::Addx | Op::Subx => {
-                let size = std_size(op);
-                let rx = dreg(op);
-                let ry = (op & 7) as usize;
-                let x = self.x;
-                if op & 8 == 0 {
-                    let (s, d) = (self.d[ry], self.d[rx]);
-                    let v = if kind == Op::Addx {
-                        self.add_core(s, d, x, size, true)
-                    } else {
-                        self.sub_core(s, d, x, size, true, true)
-                    };
-                    self.set_dreg(rx, size, v);
-                } else {
-                    let se = self.ea(bus, 0x20 | ry as u16, size);
-                    let s = self.read_ea(bus, se, size);
-                    let de = self.ea(bus, 0x20 | rx as u16, size);
-                    let d = self.read_ea(bus, de, size);
-                    let v = if kind == Op::Addx {
-                        self.add_core(s, d, x, size, true)
-                    } else {
-                        self.sub_core(s, d, x, size, true, true)
-                    };
-                    self.write_ea(bus, de, size, v);
-                }
-            }
-            Op::Cmp => {
-                let size = std_size(op);
-                let ea = self.ea(bus, op & 0x3F, size);
-                let s = self.read_ea(bus, ea, size);
-                let d = self.d[dreg(op)];
-                self.cmp_core(s, d, size);
-            }
-            Op::Cmpm => {
-                let size = std_size(op);
-                let se = self.ea(bus, 0x18 | (op & 7), size);
-                let s = self.read_ea(bus, se, size);
-                let de = self.ea(bus, 0x18 | dreg(op) as u16, size);
-                let d = self.read_ea(bus, de, size);
-                self.cmp_core(s, d, size);
-            }
-            Op::Exg => {
-                let rx = dreg(op);
-                let ry = (op & 7) as usize;
-                match op & 0x1F8 {
-                    0x140 => self.d.swap(rx, ry),
-                    0x148 => self.a.swap(rx, ry),
-                    _ => std::mem::swap(&mut self.d[rx], &mut self.a[ry]),
-                }
-            }
-
+            Op::Or | Op::And | Op::Eor => self.x_or(bus, kind, op),
+            Op::Add | Op::Sub => self.x_add(bus, kind, op),
+            Op::Adda | Op::Suba | Op::Cmpa => self.x_adda(bus, kind, op),
+            Op::Addx | Op::Subx => self.x_addx(bus, kind, op),
+            Op::Cmp => self.x_cmp(bus, kind, op),
+            Op::Cmpm => self.x_cmpm(bus, kind, op),
+            Op::Exg => self.x_exg(bus, kind, op),
             Op::ShiftMem => {
                 let kind = Self::shift_kind((op >> 9) & 3);
                 let ea = self.ea(bus, op & 0x3F, Size::Word);
@@ -674,29 +377,499 @@ impl Cpu {
                 let r = self.shift(kind, op & 0x100 != 0, v, 1, Size::Word);
                 self.write_ea(bus, ea, Size::Word, r);
             }
-            Op::ShiftReg => {
-                let size = std_size(op);
-                let count = if op & 0x20 != 0 {
-                    self.d[dreg(op)] & 63
-                } else {
-                    match (op >> 9) & 7 {
-                        0 => 8,
-                        n => n as u32,
-                    }
-                };
-                let kind = Self::shift_kind((op >> 3) & 3);
-                let r = (op & 7) as usize;
-                let v = self.shift(kind, op & 0x100 != 0, self.d[r], count, size);
-                self.set_dreg(r, size, v);
-                self.cycles += 2;
-            }
-            Op::Bitfield => self.op_bitfield(bus, op),
+            Op::ShiftReg => self.x_shift_reg(bus, kind, op),
+            Op::Bitfield => self.x_bitfield(bus, kind, op),
             Op::Mmu => self.op_mmu(bus, op),
         }
     }
 
+    /// The common instructions, for `fast`'s handlers: called with a constant `kind` and
+    /// the constant part of `op` known, all of this folds away to one instruction's code
+    /// for one size and addressing mode. The rest go through `execute`.
+    #[inline(always)]
+    pub(crate) fn execute_hot<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        match kind {
+            Op::BitDyn => self.x_bit_dyn(bus, kind, op),
+            Op::BitImm => self.x_bit_imm(bus, kind, op),
+            Op::Ori | Op::Andi | Op::Subi | Op::Addi | Op::Eori | Op::Cmpi => self.x_ori(bus, kind, op),
+            Op::Move => self.x_move(bus, kind, op),
+            Op::Movea => self.x_movea(bus, kind, op),
+            Op::Nop => self.x_nop(bus, kind, op),
+            Op::Rts => self.x_rts(bus, kind, op),
+            Op::LinkW | Op::LinkL => self.x_link_w(bus, kind, op),
+            Op::Unlk => self.x_unlk(bus, kind, op),
+            Op::Jsr => self.x_jsr(bus, kind, op),
+            Op::Jmp => self.x_jmp(bus, kind, op),
+            Op::Swap => self.x_swap(bus, kind, op),
+            Op::Pea => self.x_pea(bus, kind, op),
+            Op::ExtW => self.x_ext_w(bus, kind, op),
+            Op::ExtL | Op::ExtbL => self.x_ext_l(bus, kind, op),
+            Op::MovemToMem => self.x_movem_to_mem(bus, kind, op),
+            Op::MovemFromMem => self.x_movem_from_mem(bus, kind, op),
+            Op::MulL => self.x_mul_l(bus, kind, op),
+            Op::Negx | Op::Neg | Op::Not => self.x_negx(bus, kind, op),
+            Op::Clr => self.x_clr(bus, kind, op),
+            Op::Tst => self.x_tst(bus, kind, op),
+            Op::Lea => self.x_lea(bus, kind, op),
+            Op::Addq | Op::Subq => self.x_addq(bus, kind, op),
+            Op::Scc => self.x_scc(bus, kind, op),
+            Op::Dbcc => self.x_dbcc(bus, kind, op),
+            Op::Bcc => self.x_bcc(bus, kind, op),
+            Op::Moveq => self.x_moveq(bus, kind, op),
+            Op::DivuW | Op::DivsW => self.x_divu_w(bus, kind, op),
+            Op::MuluW | Op::MulsW => self.x_mulu_w(bus, kind, op),
+            Op::Or | Op::And | Op::Eor => self.x_or(bus, kind, op),
+            Op::Add | Op::Sub => self.x_add(bus, kind, op),
+            Op::Adda | Op::Suba | Op::Cmpa => self.x_adda(bus, kind, op),
+            Op::Addx | Op::Subx => self.x_addx(bus, kind, op),
+            Op::Cmp => self.x_cmp(bus, kind, op),
+            Op::Cmpm => self.x_cmpm(bus, kind, op),
+            Op::Exg => self.x_exg(bus, kind, op),
+            Op::ShiftReg => self.x_shift_reg(bus, kind, op),
+            _ => self.execute(bus, kind, op),
+        }
+    }
+
+    // ---------------------------------------------------------------- the common instructions
+
+    #[inline(always)]
+    fn x_bit_dyn<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let bit = self.d[dreg(op)];
+        self.bit_op(bus, op, bit);
+    }
+
+    #[inline(always)]
+    fn x_bit_imm<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let bit = self.fetch16(bus) as u32 & 0xFF;
+        self.bit_op(bus, op, bit);
+    }
+
+    #[inline(always)]
+    fn x_ori<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let size = std_size(op);
+        let imm = self.fetch_imm(bus, size);
+        let ea = self.ea(bus, op & 0x3F, size);
+        let d = self.read_ea(bus, ea, size);
+        let r = match kind {
+            Op::Ori => {
+                let r = d | imm;
+                self.flags_logic(r, size);
+                r
+            }
+            Op::Andi => {
+                let r = d & imm;
+                self.flags_logic(r, size);
+                r
+            }
+            Op::Eori => {
+                let r = d ^ imm;
+                self.flags_logic(r, size);
+                r
+            }
+            Op::Subi => self.sub_core(imm, d, false, size, false, true),
+            Op::Addi => self.add_core(imm, d, false, size, false),
+            _ => {
+                self.cmp_core(imm, d, size);
+                return;
+            }
+        };
+        self.write_ea(bus, ea, size, r);
+    }
+
+    #[inline(always)]
+    fn x_move<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let size = match op >> 12 {
+            1 => Size::Byte,
+            3 => Size::Word,
+            _ => Size::Long,
+        };
+        let src = self.ea(bus, op & 0x3F, size);
+        let v = self.read_ea(bus, src, size);
+        let dst_field = ((op >> 6) & 7) << 3 | ((op >> 9) & 7);
+        let dst = self.ea(bus, dst_field, size);
+        self.write_ea(bus, dst, size, v);
+        self.flags_logic(v, size);
+    }
+
+    #[inline(always)]
+    fn x_movea<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let size = if op >> 12 == 3 { Size::Word } else { Size::Long };
+        let src = self.ea(bus, op & 0x3F, size);
+        let v = self.read_ea(bus, src, size);
+        self.a[dreg(op)] = size.sext(v);
+    }
+
+    #[inline(always)]
+    fn x_nop<B: Bus>(&mut self, _bus: &mut B, _kind: Op, _op: u16) {}
+
+    #[inline(always)]
+    fn x_rts<B: Bus>(&mut self, bus: &mut B, _kind: Op, _op: u16) {
+        let pc = self.pop32(bus);
+        self.set_pc(pc);
+    }
+
+    #[inline(always)]
+    fn x_link_w<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let r = (op & 7) as usize;
+        let disp = if kind == Op::LinkW {
+            self.fetch16(bus) as i16 as i32 as u32
+        } else {
+            self.fetch32(bus)
+        };
+        self.a[7] = self.a[7].wrapping_sub(4);
+        let sp = self.a[7];
+        let v = self.a[r];
+        self.write32(bus, sp, v);
+        self.a[r] = sp;
+        self.a[7] = self.a[7].wrapping_add(disp);
+    }
+
+    #[inline(always)]
+    fn x_unlk<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let r = (op & 7) as usize;
+        let addr = self.a[r];
+        let v = self.read32(bus, addr);
+        self.a[7] = addr.wrapping_add(4);
+        self.a[r] = v;
+    }
+
+    #[inline(always)]
+    fn x_jsr<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let addr = self.ea_addr(bus, op & 0x3F);
+        let ret = self.pc;
+        self.push32(bus, ret);
+        self.set_pc(addr);
+    }
+
+    #[inline(always)]
+    fn x_jmp<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let addr = self.ea_addr(bus, op & 0x3F);
+        self.set_pc(addr);
+    }
+
+    #[inline(always)]
+    fn x_swap<B: Bus>(&mut self, _bus: &mut B, _kind: Op, op: u16) {
+        let r = (op & 7) as usize;
+        self.d[r] = self.d[r].rotate_left(16);
+        let v = self.d[r];
+        self.flags_logic(v, Size::Long);
+    }
+
+    #[inline(always)]
+    fn x_pea<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let addr = self.ea_addr(bus, op & 0x3F);
+        self.push32(bus, addr);
+    }
+
+    #[inline(always)]
+    fn x_ext_w<B: Bus>(&mut self, _bus: &mut B, _kind: Op, op: u16) {
+        let r = (op & 7) as usize;
+        let v = Size::Byte.sext(self.d[r]);
+        self.set_dreg(r, Size::Word, v);
+        self.flags_logic(v, Size::Word);
+    }
+
+    #[inline(always)]
+    fn x_ext_l<B: Bus>(&mut self, _bus: &mut B, kind: Op, op: u16) {
+        let r = (op & 7) as usize;
+        let v = if kind == Op::ExtL { Size::Word.sext(self.d[r]) } else { Size::Byte.sext(self.d[r]) };
+        self.d[r] = v;
+        self.flags_logic(v, Size::Long);
+    }
+
+    #[inline(always)]
+    fn x_movem_to_mem<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        self.op_movem_to_mem(bus, op);
+    }
+
+    #[inline(always)]
+    fn x_movem_from_mem<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        self.op_movem_from_mem(bus, op);
+    }
+
+    #[inline(always)]
+    fn x_mul_l<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        self.op_mul_l(bus, op);
+    }
+
+    #[inline(always)]
+    fn x_negx<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let size = std_size(op);
+        let ea = self.ea(bus, op & 0x3F, size);
+        let d = self.read_ea(bus, ea, size);
+        let r = match kind {
+            Op::Negx => {
+                let x = self.x;
+                self.sub_core(d, 0, x, size, true, true)
+            }
+            Op::Neg => self.sub_core(d, 0, false, size, false, true),
+            _ => {
+                let r = !d;
+                self.flags_logic(r, size);
+                r
+            }
+        };
+        self.write_ea(bus, ea, size, r);
+    }
+
+    #[inline(always)]
+    fn x_clr<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let size = std_size(op);
+        let ea = self.ea(bus, op & 0x3F, size);
+        self.write_ea(bus, ea, size, 0);
+        self.flags_logic(0, size);
+    }
+
+    #[inline(always)]
+    fn x_tst<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let size = std_size(op);
+        let ea = self.ea(bus, op & 0x3F, size);
+        let v = self.read_ea(bus, ea, size);
+        self.flags_logic(v, size);
+    }
+
+    #[inline(always)]
+    fn x_lea<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let addr = self.ea_addr(bus, op & 0x3F);
+        self.a[dreg(op)] = addr;
+    }
+
+    #[inline(always)]
+    fn x_addq<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let data = match (op >> 9) & 7 {
+            0 => 8,
+            n => n as u32,
+        };
+        if (op >> 3) & 7 == 1 {
+            let r = (op & 7) as usize;
+            self.a[r] = if kind == Op::Addq {
+                self.a[r].wrapping_add(data)
+            } else {
+                self.a[r].wrapping_sub(data)
+            };
+            return;
+        }
+        let size = std_size(op);
+        let ea = self.ea(bus, op & 0x3F, size);
+        let d = self.read_ea(bus, ea, size);
+        let r = if kind == Op::Addq {
+            self.add_core(data, d, false, size, false)
+        } else {
+            self.sub_core(data, d, false, size, false, true)
+        };
+        self.write_ea(bus, ea, size, r);
+    }
+
+    #[inline(always)]
+    fn x_scc<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let ea = self.ea(bus, op & 0x3F, Size::Byte);
+        let v = if self.cond(op >> 8) { 0xFF } else { 0 };
+        self.write_ea(bus, ea, Size::Byte, v);
+    }
+
+    #[inline(always)]
+    fn x_dbcc<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let r = (op & 7) as usize;
+        let base = self.pc;
+        let disp = self.fetch16(bus) as i16 as i32 as u32;
+        if !self.cond(op >> 8) {
+            let w = (self.d[r] as u16).wrapping_sub(1);
+            self.d[r] = (self.d[r] & 0xFFFF_0000) | w as u32;
+            if w != 0xFFFF {
+                self.set_pc(base.wrapping_add(disp));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn x_bcc<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let cc = (op >> 8) & 15;
+        let base = self.pc;
+        let disp = match op & 0xFF {
+            0 => self.fetch16(bus) as i16 as i32 as u32,
+            0xFF => self.fetch32(bus),
+            d => d as u8 as i8 as i32 as u32,
+        };
+        if cc == 1 {
+            let ret = self.pc;
+            self.push32(bus, ret);
+            self.set_pc(base.wrapping_add(disp));
+        } else if self.cond(cc) {
+            self.set_pc(base.wrapping_add(disp));
+            self.cycles += 2;
+        }
+    }
+
+    #[inline(always)]
+    fn x_moveq<B: Bus>(&mut self, _bus: &mut B, _kind: Op, op: u16) {
+        let v = op as u8 as i8 as i32 as u32;
+        self.d[dreg(op)] = v;
+        self.flags_logic(v, Size::Long);
+    }
+
+    #[inline(always)]
+    fn x_divu_w<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        self.op_div_w(bus, op, kind == Op::DivsW);
+    }
+
+    #[inline(always)]
+    fn x_mulu_w<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let ea = self.ea(bus, op & 0x3F, Size::Word);
+        let s = self.read_ea(bus, ea, Size::Word);
+        let r = dreg(op);
+        let v = if kind == Op::MulsW {
+            (s as u16 as i16 as i32).wrapping_mul(self.d[r] as u16 as i16 as i32) as u32
+        } else {
+            s.wrapping_mul(self.d[r] & 0xFFFF)
+        };
+        self.d[r] = v;
+        self.flags_logic(v, Size::Long);
+        self.cycles += 26;
+    }
+
+    #[inline(always)]
+    fn x_or<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let size = std_size(op);
+        let r = dreg(op);
+        let ea = self.ea(bus, op & 0x3F, size);
+        let s = self.read_ea(bus, ea, size);
+        let v = match kind {
+            Op::Or => s | self.d[r],
+            Op::And => s & self.d[r],
+            _ => s ^ self.d[r],
+        };
+        self.flags_logic(v, size);
+        if kind != Op::Eor && op & 0x100 == 0 {
+            self.set_dreg(r, size, v);
+        } else {
+            self.write_ea(bus, ea, size, v);
+        }
+    }
+
+    #[inline(always)]
+    fn x_add<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let size = std_size(op);
+        let r = dreg(op);
+        let ea = self.ea(bus, op & 0x3F, size);
+        let e = self.read_ea(bus, ea, size);
+        let dn = self.d[r];
+        if op & 0x100 == 0 {
+            let v = if kind == Op::Add {
+                self.add_core(e, dn, false, size, false)
+            } else {
+                self.sub_core(e, dn, false, size, false, true)
+            };
+            self.set_dreg(r, size, v);
+        } else {
+            let v = if kind == Op::Add {
+                self.add_core(dn, e, false, size, false)
+            } else {
+                self.sub_core(dn, e, false, size, false, true)
+            };
+            self.write_ea(bus, ea, size, v);
+        }
+    }
+
+    #[inline(always)]
+    fn x_adda<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let size = if op & 0x100 != 0 { Size::Long } else { Size::Word };
+        let ea = self.ea(bus, op & 0x3F, size);
+        let s = size.sext(self.read_ea(bus, ea, size));
+        let r = dreg(op);
+        match kind {
+            Op::Adda => self.a[r] = self.a[r].wrapping_add(s),
+            Op::Suba => self.a[r] = self.a[r].wrapping_sub(s),
+            _ => {
+                let d = self.a[r];
+                self.cmp_core(s, d, Size::Long);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn x_addx<B: Bus>(&mut self, bus: &mut B, kind: Op, op: u16) {
+        let size = std_size(op);
+        let rx = dreg(op);
+        let ry = (op & 7) as usize;
+        let x = self.x;
+        if op & 8 == 0 {
+            let (s, d) = (self.d[ry], self.d[rx]);
+            let v = if kind == Op::Addx {
+                self.add_core(s, d, x, size, true)
+            } else {
+                self.sub_core(s, d, x, size, true, true)
+            };
+            self.set_dreg(rx, size, v);
+        } else {
+            let se = self.ea(bus, 0x20 | ry as u16, size);
+            let s = self.read_ea(bus, se, size);
+            let de = self.ea(bus, 0x20 | rx as u16, size);
+            let d = self.read_ea(bus, de, size);
+            let v = if kind == Op::Addx {
+                self.add_core(s, d, x, size, true)
+            } else {
+                self.sub_core(s, d, x, size, true, true)
+            };
+            self.write_ea(bus, de, size, v);
+        }
+    }
+
+    #[inline(always)]
+    fn x_cmp<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let size = std_size(op);
+        let ea = self.ea(bus, op & 0x3F, size);
+        let s = self.read_ea(bus, ea, size);
+        let d = self.d[dreg(op)];
+        self.cmp_core(s, d, size);
+    }
+
+    #[inline(always)]
+    fn x_cmpm<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        let size = std_size(op);
+        let se = self.ea(bus, 0x18 | (op & 7), size);
+        let s = self.read_ea(bus, se, size);
+        let de = self.ea(bus, 0x18 | dreg(op) as u16, size);
+        let d = self.read_ea(bus, de, size);
+        self.cmp_core(s, d, size);
+    }
+
+    #[inline(always)]
+    fn x_exg<B: Bus>(&mut self, _bus: &mut B, _kind: Op, op: u16) {
+        let rx = dreg(op);
+        let ry = (op & 7) as usize;
+        match op & 0x1F8 {
+            0x140 => self.d.swap(rx, ry),
+            0x148 => self.a.swap(rx, ry),
+            _ => std::mem::swap(&mut self.d[rx], &mut self.a[ry]),
+        }
+    }
+
+    #[inline(always)]
+    fn x_shift_reg<B: Bus>(&mut self, _bus: &mut B, _kind: Op, op: u16) {
+        let size = std_size(op);
+        let count = if op & 0x20 != 0 {
+            self.d[dreg(op)] & 63
+        } else {
+            match (op >> 9) & 7 {
+                0 => 8,
+                n => n as u32,
+            }
+        };
+        let kind = Self::shift_kind((op >> 3) & 3);
+        let r = (op & 7) as usize;
+        let v = self.shift(kind, op & 0x100 != 0, self.d[r], count, size);
+        self.set_dreg(r, size, v);
+        self.cycles += 2;
+    }
+
+    #[inline(always)]
+    fn x_bitfield<B: Bus>(&mut self, bus: &mut B, _kind: Op, op: u16) {
+        self.op_bitfield(bus, op);
+    }
+
     // ---------------------------------------------------------------- bit operations
 
+    #[inline(always)]
     fn bit_op<B: Bus>(&mut self, bus: &mut B, op: u16, bit: u32) {
         let kind = (op >> 6) & 3;
         if (op >> 3) & 7 == 0 {
@@ -876,6 +1049,7 @@ impl Cpu {
 
     // ---------------------------------------------------------------- MOVEM
 
+    #[inline(always)]
     fn op_movem_to_mem<B: Bus>(&mut self, bus: &mut B, op: u16) {
         let size = if op & 0x40 != 0 { Size::Long } else { Size::Word };
         let mask = self.fetch16(bus);
@@ -913,6 +1087,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn op_movem_from_mem<B: Bus>(&mut self, bus: &mut B, op: u16) {
         let size = if op & 0x40 != 0 { Size::Long } else { Size::Word };
         let mask = self.fetch16(bus);
@@ -938,6 +1113,7 @@ impl Cpu {
 
     // ---------------------------------------------------------------- multiply / divide
 
+    #[inline(always)]
     fn op_mul_l<B: Bus>(&mut self, bus: &mut B, op: u16) {
         let ext = self.fetch16(bus);
         let ea = self.ea(bus, op & 0x3F, Size::Long);
@@ -971,6 +1147,7 @@ impl Cpu {
         self.cycles += 42;
     }
 
+    #[inline(always)]
     fn op_div_w<B: Bus>(&mut self, bus: &mut B, op: u16, signed: bool) {
         let ea = self.ea(bus, op & 0x3F, Size::Word);
         let src = self.read_ea(bus, ea, Size::Word);
@@ -1129,68 +1306,68 @@ impl Cpu {
         }
     }
 
+    /// Shift or rotate the low `size` bits of `val` by `count` (0 to 63), setting the flags.
+    #[inline(always)]
     fn shift(&mut self, kind: ShiftKind, left: bool, val: u32, count: u32, size: Size) -> u32 {
-        let mask = size.mask();
-        let msb = size.msb();
-        let mut v = val & mask;
-        let mut c = false;
-        let mut overflow = false;
+        let bits = size.bits();
+        let mask = size.mask() as u64;
+        let v = val as u64 & mask;
+        let r;
         match kind {
-            ShiftKind::As | ShiftKind::Ls => {
-                for _ in 0..count {
-                    if left {
-                        c = v & msb != 0;
-                        let nv = (v << 1) & mask;
-                        if (nv ^ v) & msb != 0 {
-                            overflow = true;
-                        }
-                        v = nv;
+            // The bit shifted out last is found just past the end shifted towards (zeros,
+            // or the sign for ASR, once everything has gone).
+            ShiftKind::As | ShiftKind::Ls if left => {
+                let wide = v << count;
+                r = wide & mask;
+                self.c = count > 0 && wide >> bits & 1 != 0;
+                // ASL overflows if the sign changes on the way: the bits that pass
+                // through it (or that it starts with) aren't all the same.
+                self.v = kind == ShiftKind::As
+                    && if count < bits {
+                        let through = v >> (bits - 1 - count);
+                        through != 0 && through != (2u64 << count) - 1
                     } else {
-                        c = v & 1 != 0;
-                        let fill = if kind == ShiftKind::As { v & msb } else { 0 };
-                        v = (v >> 1) | fill;
-                    }
-                }
+                        v != 0
+                    };
                 if count > 0 {
-                    self.x = c;
+                    self.x = self.c;
                 }
-                self.c = c;
-                self.v = kind == ShiftKind::As && overflow;
+            }
+            ShiftKind::As | ShiftKind::Ls => {
+                let wide = if kind == ShiftKind::As { size.sext(val) as i32 as i64 } else { v as i64 };
+                // One place short, so the last bit out is still there.
+                let nearly = wide << 1 >> count;
+                r = (nearly >> 1) as u64 & mask;
+                self.c = count > 0 && nearly & 1 != 0;
+                self.v = false;
+                if count > 0 {
+                    self.x = self.c;
+                }
             }
             ShiftKind::Rox => {
-                let mut x = self.x;
-                for _ in 0..count {
-                    if left {
-                        let out = v & msb != 0;
-                        v = ((v << 1) | x as u32) & mask;
-                        x = out;
-                    } else {
-                        let out = v & 1 != 0;
-                        v = (v >> 1) | if x { msb } else { 0 };
-                        x = out;
-                    }
-                }
-                self.x = x;
-                self.c = x;
+                // X is one more bit, above the operand.
+                let n = count % (bits + 1);
+                let n = if left { n } else { (bits + 1 - n) % (bits + 1) };
+                let w = v | (self.x as u64) << bits;
+                let all = mask << 1 | 1;
+                let w = (w << n | w >> (bits + 1 - n)) & all;
+                r = w & mask;
+                self.x = w >> bits != 0;
+                self.c = self.x;
                 self.v = false;
             }
             ShiftKind::Ro => {
-                for _ in 0..count {
-                    if left {
-                        c = v & msb != 0;
-                        v = ((v << 1) | c as u32) & mask;
-                    } else {
-                        c = v & 1 != 0;
-                        v = (v >> 1) | if c { msb } else { 0 };
-                    }
-                }
-                self.c = count > 0 && c;
+                let n = count % bits;
+                let n = if left { n } else { (bits - n) % bits };
+                r = (v << n | v >> (bits - n)) & mask;
+                self.c = count > 0 && if left { r & 1 != 0 } else { r >> (bits - 1) != 0 };
                 self.v = false;
             }
         }
-        self.n = v & msb != 0;
-        self.z = v == 0;
-        v
+        let r = r as u32;
+        self.n = r & size.msb() != 0;
+        self.z = r == 0;
+        r
     }
 
     // ---------------------------------------------------------------- bitfields
@@ -1372,6 +1549,109 @@ impl Cpu {
                 self.mmu.mmusr = 0;
             }
             _ => self.line_f(bus),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Cpu {
+        /// A shift as the 68030's manual describes it, one place at a time.
+        fn shift_by_ones(&mut self, kind: ShiftKind, left: bool, val: u32, count: u32, size: Size) -> u32 {
+            let mask = size.mask();
+            let msb = size.msb();
+            let mut v = val & mask;
+            let mut c = false;
+            let mut overflow = false;
+            match kind {
+                ShiftKind::As | ShiftKind::Ls => {
+                    for _ in 0..count {
+                        if left {
+                            c = v & msb != 0;
+                            let nv = (v << 1) & mask;
+                            if (nv ^ v) & msb != 0 {
+                                overflow = true;
+                            }
+                            v = nv;
+                        } else {
+                            c = v & 1 != 0;
+                            let fill = if kind == ShiftKind::As { v & msb } else { 0 };
+                            v = (v >> 1) | fill;
+                        }
+                    }
+                    if count > 0 {
+                        self.x = c;
+                    }
+                    self.c = c;
+                    self.v = kind == ShiftKind::As && overflow;
+                }
+                ShiftKind::Rox => {
+                    let mut x = self.x;
+                    for _ in 0..count {
+                        if left {
+                            let out = v & msb != 0;
+                            v = ((v << 1) | x as u32) & mask;
+                            x = out;
+                        } else {
+                            let out = v & 1 != 0;
+                            v = (v >> 1) | if x { msb } else { 0 };
+                            x = out;
+                        }
+                    }
+                    self.x = x;
+                    self.c = x;
+                    self.v = false;
+                }
+                ShiftKind::Ro => {
+                    for _ in 0..count {
+                        if left {
+                            c = v & msb != 0;
+                            v = ((v << 1) | c as u32) & mask;
+                        } else {
+                            c = v & 1 != 0;
+                            v = (v >> 1) | if c { msb } else { 0 };
+                        }
+                    }
+                    self.c = count > 0 && c;
+                    self.v = false;
+                }
+            }
+            self.n = v & msb != 0;
+            self.z = v == 0;
+            v
+        }
+    }
+
+    #[test]
+    fn shifts_match_shifting_one_place_at_a_time() {
+        let (mut one, mut fast) = (Cpu::new(), Cpu::new());
+        let mut seed = 1u32;
+        for size in [Size::Byte, Size::Word, Size::Long] {
+            for kind in [ShiftKind::As, ShiftKind::Ls, ShiftKind::Rox, ShiftKind::Ro] {
+                for i in 0..300u32 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = match i {
+                        0 => 0,
+                        1 => !0,
+                        2 => size.msb(),
+                        3 => 1,
+                        4 => !size.msb(),
+                        _ => seed ^ seed >> 15,
+                    };
+                    for count in 0..64 {
+                        for (left, x) in [(false, false), (false, true), (true, false), (true, true)] {
+                            for c in [&mut one, &mut fast] {
+                                c.set_ccr(if x { 0x10 } else { 0 });
+                            }
+                            let want = one.shift_by_ones(kind, left, v, count, size);
+                            let got = fast.shift(kind, left, v, count, size);
+                            assert_eq!((got, fast.ccr()), (want, one.ccr()), "{size:?} left {left} {v:08X} by {count} x {x}");
+                        }
+                    }
+                }
+            }
         }
     }
 }

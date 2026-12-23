@@ -137,7 +137,16 @@ pub struct AmigaBus {
     cpu_busy: Vec<bool>,
     z2_base: Option<u32>,
     /// Stock A1200 timing (see Machine::set_stock).
-    pub stock: bool,
+    stock: bool,
+    /// Where fast RAM starts and how many addresses a long access may start at in it, when
+    /// it's on the CPU's own bus (0 when there's none, or with stock timing): the quick
+    /// way to it.
+    fast_base: u32,
+    fast_len: u32,
+    /// See `Machine::set_quick_bus`.
+    pub quick: bool,
+    /// When the chip bus is done with the CPU's last write to chip RAM (`quick`).
+    posted: u64,
     overlay: bool,
     map: Vec<Region>,
 }
@@ -180,6 +189,10 @@ impl AmigaBus {
             cpu_busy: vec![false; 0x100],
             z2_base: None,
             stock: false,
+            fast_base: 0,
+            fast_len: 0,
+            quick: false,
+            posted: 0,
             overlay: true,
             map: vec![Region::Unmapped; 0x10000],
         };
@@ -235,7 +248,34 @@ impl AmigaBus {
                 m[p] = Region::Z2Ram;
             }
         }
+        self.find_fast();
+    }
 
+    pub fn stock(&self) -> bool {
+        self.stock
+    }
+
+    pub fn set_stock(&mut self, on: bool) {
+        self.stock = on;
+        self.find_fast();
+    }
+
+    fn find_fast(&mut self) {
+        self.fast_base = self.z2_base.unwrap_or(0);
+        // (The last three addresses take the long way, which looks at what follows.)
+        let whole = self.z2_base == Some(0x20_0000);
+        self.fast_len = if whole && !self.stock { Z2_SIZE as u32 - 3 } else { 0 };
+    }
+
+    /// `N` bytes (at most 4) of fast RAM on the CPU's own bus: None for anything else.
+    #[inline(always)]
+    fn fast<const N: usize>(&mut self, addr: u32, clock: &mut u64) -> Option<&mut [u8; N]> {
+        let o = addr.wrapping_sub(self.fast_base);
+        if o >= self.fast_len {
+            return None;
+        }
+        *clock += 4;
+        self.z2.get_mut(o as usize..o as usize + N)?.try_into().ok()
     }
 
     // ------------------------------------------------------------ timing
@@ -251,8 +291,27 @@ impl AmigaBus {
         }
     }
 
+    /// `charge` for a write: with `quick`, one to chip RAM is left for the chip bus to
+    /// finish, and the CPU waits only for its last one to have gone.
+    #[inline]
+    fn charge_write(&mut self, region: Region, clock: &mut u64) {
+        if self.quick && region == Region::Chip {
+            let before = *clock;
+            let mut done = before;
+            self.charge_time(region, &mut done);
+            *clock = before.max(self.posted) + 4;
+            self.posted = done;
+            self.bus_wait += *clock - before;
+        } else {
+            self.charge(region, clock);
+        }
+    }
+
     #[inline]
     fn charge_time(&self, region: Region, clock: &mut u64) {
+        if self.quick && region != Region::Kick {
+            *clock = (*clock).max(self.posted);
+        }
         match region {
             // Fast RAM on the 32-bit CPU bus.
             Region::Z2Ram if !self.stock => *clock += 4,
@@ -268,8 +327,8 @@ impl AmigaBus {
                 // A stock A1200's 68020, on the motherboard, takes one memory cycle for
                 // a chip RAM access; an accelerator's CPU, going through the trapdoor
                 // slot, two (SysInfo's chip speed: 10.8 x an A600 on a stock A1200,
-                // about 6 with accelerators).
-                let n = if self.stock && region != Region::Custom { 1 } else { 2 };
+                // about 6 with accelerators, unless `quick`).
+                let n = if (self.stock || self.quick) && region != Region::Custom { 1 } else { 2 };
                 *clock = c * CPU_PER_CCK + n * CPU_PER_CCK;
             }
             Region::Gayle | Region::Autoconfig => {
@@ -1099,8 +1158,10 @@ impl AmigaBus {
     }
 }
 
-impl Bus for AmigaBus {
-    fn read8(&mut self, addr: u32, clock: &mut u64) -> u8 {
+/// CPU accesses to anything but fast RAM at full speed.
+impl AmigaBus {
+    #[inline(never)]
+    fn read8_far(&mut self, addr: u32, clock: &mut u64) -> u8 {
         if matches!(self.region(addr), Region::Chip | Region::ChipOverlay) {
             self.blit_touch(addr, *clock);
         }
@@ -1108,7 +1169,8 @@ impl Bus for AmigaBus {
         self.read_byte(addr, *clock)
     }
 
-    fn read16(&mut self, addr: u32, clock: &mut u64) -> u16 {
+    #[inline(never)]
+    fn read16_far(&mut self, addr: u32, clock: &mut u64) -> u16 {
         if matches!(self.region(addr), Region::Chip | Region::ChipOverlay) {
             self.blit_touch(addr, *clock);
         }
@@ -1120,7 +1182,8 @@ impl Bus for AmigaBus {
         self.read_word_raw(addr, *clock)
     }
 
-    fn read32(&mut self, addr: u32, clock: &mut u64) -> u32 {
+    #[inline(never)]
+    fn read32_far(&mut self, addr: u32, clock: &mut u64) -> u32 {
         if matches!(self.region(addr), Region::Chip | Region::ChipOverlay) {
             self.blit_touch(addr, *clock);
         }
@@ -1135,34 +1198,35 @@ impl Bus for AmigaBus {
         (self.read_word_raw(addr, *clock) as u32) << 16 | self.read_word_raw(addr.wrapping_add(2), *clock) as u32
     }
 
-    const COHERENT_CODE: bool = true;
-
-    fn write8(&mut self, addr: u32, val: u8, clock: &mut u64) {
+    #[inline(never)]
+    fn write8_far(&mut self, addr: u32, val: u8, clock: &mut u64) {
         if matches!(self.region(addr), Region::Chip | Region::ChipOverlay) {
             self.blit_touch(addr, *clock);
         }
         self.poll_dirty = true;
-        self.charge(self.region(addr), clock);
+        self.charge_write(self.region(addr), clock);
         self.watch_write(addr, 1, val as u32);
         self.write_byte(addr, val, *clock);
     }
 
-    fn write16(&mut self, addr: u32, val: u16, clock: &mut u64) {
+    #[inline(never)]
+    fn write16_far(&mut self, addr: u32, val: u16, clock: &mut u64) {
         if matches!(self.region(addr), Region::Chip | Region::ChipOverlay) {
             self.blit_touch(addr, *clock);
         }
         self.poll_dirty = true;
-        self.charge(self.region(addr), clock);
+        self.charge_write(self.region(addr), clock);
         self.watch_write(addr, 2, val as u32);
         self.write_word_raw(addr, val, *clock);
     }
 
-    fn write32(&mut self, addr: u32, val: u32, clock: &mut u64) {
+    #[inline(never)]
+    fn write32_far(&mut self, addr: u32, val: u32, clock: &mut u64) {
         if matches!(self.region(addr), Region::Chip | Region::ChipOverlay) {
             self.blit_touch(addr, *clock);
         }
         self.poll_dirty = true;
-        self.charge(self.region(addr), clock);
+        self.charge_write(self.region(addr), clock);
         self.watch_write(addr, 4, val);
         if let Some(s) = self.mem_slice_mut(addr, 4) {
             s.copy_from_slice(&val.to_be_bytes());
@@ -1170,6 +1234,70 @@ impl Bus for AmigaBus {
         }
         self.write_word_raw(addr, (val >> 16) as u16, *clock);
         self.write_word_raw(addr.wrapping_add(2), val as u16, *clock);
+    }
+}
+
+impl Bus for AmigaBus {
+    #[inline(always)]
+    fn read8(&mut self, addr: u32, clock: &mut u64) -> u8 {
+        match self.fast::<1>(addr, clock) {
+            Some(m) => m[0],
+            None => self.read8_far(addr, clock),
+        }
+    }
+
+    #[inline(always)]
+    fn read16(&mut self, addr: u32, clock: &mut u64) -> u16 {
+        match self.fast(addr, clock) {
+            Some(m) => u16::from_be_bytes(*m),
+            None => self.read16_far(addr, clock),
+        }
+    }
+
+    #[inline(always)]
+    fn read32(&mut self, addr: u32, clock: &mut u64) -> u32 {
+        match self.fast(addr, clock) {
+            Some(m) => u32::from_be_bytes(*m),
+            None => self.read32_far(addr, clock),
+        }
+    }
+
+    const COHERENT_CODE: bool = true;
+
+    #[inline(always)]
+    fn write8(&mut self, addr: u32, val: u8, clock: &mut u64) {
+        self.poll_dirty = true;
+        if self.watch.is_none() {
+            if let Some(m) = self.fast(addr, clock) {
+                *m = val.to_be_bytes();
+                return;
+            }
+        }
+        self.write8_far(addr, val, clock);
+    }
+
+    #[inline(always)]
+    fn write16(&mut self, addr: u32, val: u16, clock: &mut u64) {
+        self.poll_dirty = true;
+        if self.watch.is_none() {
+            if let Some(m) = self.fast(addr, clock) {
+                *m = val.to_be_bytes();
+                return;
+            }
+        }
+        self.write16_far(addr, val, clock);
+    }
+
+    #[inline(always)]
+    fn write32(&mut self, addr: u32, val: u32, clock: &mut u64) {
+        self.poll_dirty = true;
+        if self.watch.is_none() {
+            if let Some(m) = self.fast(addr, clock) {
+                *m = val.to_be_bytes();
+                return;
+            }
+        }
+        self.write32_far(addr, val, clock);
     }
 
     fn reset_devices(&mut self, _clock: &mut u64) {

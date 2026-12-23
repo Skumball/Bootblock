@@ -78,6 +78,13 @@ pub struct Machine {
     /// How much faster than a 28 MHz 68030 the CPU runs its own work, in sixteenths
     /// (see `CPU_SPEED`).
     pub cpu_speed: u32,
+    /// The last frame's average `cpu_speed` at Max (see `run_frame_max`).
+    pub max_speed_now: u32,
+    /// Max: the speed the game has use for, and how much of its time the CPU has lately
+    /// spent waiting, and how many of the frames had a new picture.
+    max_wanted: u32,
+    max_idle: f64,
+    max_pictures: f64,
     /// Leftover fraction of a clock from running the CPU faster.
     speed_rem: u64,
     /// The CPU waits three times as long for chip RAM, the custom chips and the CIAs,
@@ -87,7 +94,7 @@ pub struct Machine {
     pub narrow_bus: bool,
     /// The last backward branch's target and the CPU's state there (see `idle`).
     idle_mark: IdleMark,
-    /// CPU clocks skipped by `idle` (for measurement).
+    /// CPU clocks skipped by `idle`, or stopped (for Max, and for measurement).
     pub idle_skipped: u64,
     /// Frame being drawn.
     back: Vec<u32>,
@@ -95,6 +102,9 @@ pub struct Machine {
     ipl_want: (u8, u64),
     /// Level presented to the CPU.
     ipl_out: u8,
+    /// Paula's interrupt registers when the CPU was last given their level (u32::MAX if it
+    /// is still to come): while they stay so there's nothing to do.
+    ipl_settled: u32,
     /// Where a game on several floppies asks for a disk (see `diskswap`).
     pub swap_hooks: diskswap::Hooks,
     /// Disks asked for: (frame, what was asked, the disk put in).
@@ -122,33 +132,57 @@ pub const CPU_SPEED_SLOW: u32 = 7;
 /// an A500 or A600. Not cycle-exact: the speed overall, not each instruction's timing.
 pub const CPU_SPEED_A500: u32 = 2;
 
-/// The frontend's Dynamic speed (chosen per game): the CPU as fast as the host keeps up
-/// with, from the usual 56 MHz to 3 times that (168 MHz). How much of a frame's 20 ms
-/// the emulation may take, leaving the rest for showing the picture and playing the
-/// sound, and the top speed. (224 MHz crackled now and then: a frame that suddenly
-/// needs more runs further over the more the CPU has been given; 112 MHz didn't. 12 ms
-/// held Alien Breed 3D 2 at 110 MHz, 10 ms at 85, 14 ms at 133 without crackling; 16 ms
-/// distorted its intro's sound; a game's top speed can now be lowered if one crackles.)
-pub const FASTER_BUDGET: f64 = 0.016;
-pub const FASTER_MAX: u32 = CPU_SPEED * 3;
+/// The frontend's Max speed (`Machine::run_frame_max`): the CPU as fast as the PC keeps up
+/// with. Any game climbs from the usual 56 MHz to 168; one that goes on using the CPU (3D
+/// ones above all) climbs on, to 20 times the usual at most. How much of a frame's 20 ms
+/// the emulation may take, leaving the rest for showing the picture and playing the sound.
+pub const MAX_BUDGET: f64 = 0.015;
+pub const MAX_SPEED: u32 = CPU_SPEED * 20;
+const MAX_ANY_GAME: u32 = CPU_SPEED * 3;
 
-/// Dynamic: the CPU speed for the next frame, from this one's and how long it took to
-/// emulate (seconds), at most `max` (the game's top speed: FASTER_MAX or lower). Up
-/// while there's time to spare, down when a frame runs over; never slower than usual. A game waiting for the next frame costs next to nothing
-/// however fast its CPU, so the time goes to games that draw (3D ones). The chipset,
-/// and so music, timers and the 50 Hz frame, keep real time.
-pub fn faster_speed(speed: u32, took: f64, max: u32) -> u32 {
+/// Max: how fast a game could do with the CPU next frame, from this one's, how much of its
+/// time the CPU has lately spent waiting and how many of the frames showed a new picture
+/// (0 to 1 each). Not simply flat out: most games wait for the next frame and wouldn't show
+/// the difference, and some can't take it. Alien Breed II queues up to 24 rows of a new
+/// level a frame for its display, and loses the rest if the CPU draws more (from about
+/// 390 MHz up). So past 168 MHz it climbs only for a game with pictures to gain, one that
+/// draws new ones but not every frame, and steadily, over a second or two. (Nor for one that
+/// waits half the time: at every second frame it would have made every frame already.)
+fn wanted_speed(speed: u32, idle: f64, pictures: f64) -> u32 {
+    let still = pictures < 0.04;
+    let up = speed as f64 * 1.03 + 1.0;
+    let next = if idle < 0.5 && !still && pictures < 0.9 {
+        up
+    } else if speed < MAX_ANY_GAME {
+        up.min(MAX_ANY_GAME as f64)
+    } else if idle > 0.65 || still {
+        (speed as f64 * 0.99).max(MAX_ANY_GAME as f64)
+    } else {
+        speed as f64
+    };
+    (next as u32).clamp(CPU_SPEED, MAX_SPEED)
+}
+
+/// How many lines Max runs between looks at the PC's clock.
+const PACE_LINES: u64 = 8;
+
+/// Max: the CPU speed for the frame's next lines, from what the last ones took to emulate
+/// (`per_line`, seconds) and the time and lines the frame has left. Straight down to what
+/// fits, so a game that suddenly needs more never runs a frame over (which would crackle);
+/// up while there's time to spare. A game waiting for the next frame costs next to nothing
+/// however fast its CPU, so the time goes to games that draw (3D ones). The chipset, and so
+/// music, timers and the 50 Hz frame, keep real time.
+pub fn pace(speed: u32, per_line: f64, time_left: f64, lines_left: u64) -> u32 {
+    let needs = per_line * lines_left as f64;
     let speed = speed as f64;
-    let next = if took > FASTER_BUDGET {
-        // Straight down to what fits (a game starting to draw after waiting at top speed).
-        speed * (FASTER_BUDGET / took).max(0.1)
-    } else if took < FASTER_BUDGET * 0.9 {
-        // Up until a frame takes 90% of the budget (stopping at 75% left 3D games short).
-        speed * 1.06 + 1.0
+    let next = if needs > time_left {
+        speed * (time_left / needs).max(0.05)
+    } else if needs < time_left * 0.9 {
+        speed * 1.08 + 1.0
     } else {
         speed
     };
-    (next as u32).clamp(CPU_SPEED, max.clamp(CPU_SPEED, FASTER_MAX))
+    (next as u32).clamp(CPU_SPEED, MAX_SPEED)
 }
 
 /// CPU clocks between Paula raising its interrupt level and the CPU seeing it
@@ -196,6 +230,10 @@ impl Machine {
             framing: ([0; 4], None),
             content_seen: Default::default(),
             cpu_speed: CPU_SPEED,
+            max_speed_now: CPU_SPEED,
+            max_wanted: CPU_SPEED,
+            max_idle: 0.0,
+            max_pictures: 0.0,
             speed_rem: 0,
             narrow_bus: false,
             idle_mark: IdleMark::default(),
@@ -203,6 +241,7 @@ impl Machine {
             back: vec![0; FB_W * SCREEN_ROWS],
             ipl_want: (0, 0),
             ipl_out: 0,
+            ipl_settled: u32::MAX,
             swap_hooks: Default::default(),
             disk_requests: Vec::new(),
         };
@@ -260,6 +299,7 @@ impl Machine {
         self.cpu.cycles = 0;
         self.ipl_want = (0, 0);
         self.ipl_out = 0;
+        self.ipl_settled = u32::MAX;
         self.swap_hooks = Default::default();
         self.cpu.set_ipl(0);
         self.line = 0;
@@ -314,7 +354,7 @@ impl Machine {
                 if let Some(h) = self.pc_hist.as_mut() {
                     *h.entry(self.cpu.pc).or_default() += 1;
                 }
-                self.step_cpu(next);
+                self.step_cpu(next, Scale::new(self.cpu_speed));
             }
             while let Some(ev) = self.sched.pop_due(self.cpu.cycles) {
                 self.handle(ev);
@@ -330,12 +370,21 @@ impl Machine {
 
     /// Run instructions until `next` with no debugging aids to check.
     fn run_lean(&mut self, next: u64) {
+        if self.swap_hooks.pcs.is_empty() {
+            self.run_loop::<false>(next);
+        } else {
+            self.run_loop::<true>(next);
+        }
+    }
+
+    fn run_loop<const HOOKS: bool>(&mut self, next: u64) {
+        let scale = Scale::new(self.cpu_speed);
         while self.cpu.cycles < next {
             self.bus.cur_pc = self.cpu.pc;
-            if !self.swap_hooks.pcs.is_empty() {
+            if HOOKS {
                 self.disk_wanted();
             }
-            self.step_cpu(next);
+            self.step_cpu(next, scale);
             if self.cpu.pc < self.cpu.last_pc() {
                 self.idle(next);
             }
@@ -349,23 +398,36 @@ impl Machine {
     /// turns are skipped by moving the clock on by whole turns. This is a game waiting
     /// for the vertical blank, the blitter or a button; it then sees the change at the
     /// same point of its loop as it would have.
+    #[inline(always)]
     fn idle(&mut self, next: u64) {
-        let now = self.cpu.cycles;
-        let mark = IdleMark { pc: self.cpu.pc, d: self.cpu.d, a: self.cpu.a, sr: self.cpu.sr(), cycles: now, instructions: self.cpu.instructions };
         let m = &self.idle_mark;
-        if !self.bus.poll_dirty
-            && m.pc == mark.pc
-            && m.d == mark.d
-            && m.a == mark.a
-            && m.sr == mark.sr
+        if !self.bus.poll_dirty && m.pc == self.cpu.pc && m.d == self.cpu.d && m.a == self.cpu.a {
+            self.skip_turns(next);
+        }
+        let m = &mut self.idle_mark;
+        m.pc = self.cpu.pc;
+        m.d = self.cpu.d;
+        m.a = self.cpu.a;
+        m.flags = self.cpu.sr();
+        m.cycles = self.cpu.cycles;
+        m.instructions = self.cpu.instructions;
+        self.bus.poll_dirty = false;
+    }
+
+    /// `idle` for a loop that has come round with its registers as they were.
+    #[inline(never)]
+    fn skip_turns(&mut self, next: u64) {
+        let now = self.cpu.cycles;
+        let m = &self.idle_mark;
+        let per_turn = self.cpu.instructions - m.instructions;
+        if m.flags == self.cpu.sr()
             && !self.cpu.t1
-            && mark.instructions - m.instructions <= IDLE_MAX_INSTRUCTIONS
+            && per_turn <= IDLE_MAX_INSTRUCTIONS
             && self.ipl_out <= self.cpu.int_mask
             && self.ipl_out < 7
             && !self.bus.custom.blit_change_at(m.cycles).is_some_and(|t| t > m.cycles && t <= now)
         {
             let period = now - m.cycles;
-            let per_turn = mark.instructions - m.instructions;
             let mut until = next;
             if let Some(t) = self.bus.custom.blit_change_at(now) {
                 until = until.min(t);
@@ -380,8 +442,6 @@ impl Machine {
                 self.idle_skipped += turns * period;
             }
         }
-        self.idle_mark = IdleMark { cycles: self.cpu.cycles, instructions: self.cpu.instructions, ..mark };
-        self.bus.poll_dirty = false;
     }
 
     /// The CPU is about to run one of the functions a disk is asked for through: put in
@@ -412,26 +472,24 @@ impl Machine {
 
     /// One instruction, at the machine's CPU speed; a stopped or halted CPU waits for `next`.
     #[inline(always)]
-    fn step_cpu(&mut self, next: u64) {
+    fn step_cpu(&mut self, next: u64, scale: Scale) {
         let (c0, w0) = (self.cpu.cycles, self.bus.bus_wait);
         self.cpu.step(&mut self.bus);
-        if self.cpu_speed != 16 {
+        if scale.speed != 16 {
             // The CPU's own part of the instruction (decoding, the caches, fast RAM
             // and ROM) runs faster; its accesses to chip RAM, the custom chips and
             // the CIAs still take real time, so DMA, sound and timers are unchanged.
             let d = self.cpu.cycles - c0;
             let wait = (self.bus.bus_wait - w0).min(d);
             let own = (d - wait) * 16 + self.speed_rem;
-            let speed = self.cpu_speed.max(1) as u64;
-            self.speed_rem = own % speed;
+            let (own, rem) = scale.divide(own);
+            self.speed_rem = rem;
             let wait = if self.narrow_bus { wait * 3 } else { wait };
-            self.cpu.cycles = c0 + wait + own / speed;
+            self.cpu.cycles = c0 + wait + own;
         }
         self.update_ipl();
-        if self.cpu.stopped && self.bus.custom.intc.ipl() <= self.cpu.int_mask {
-            self.cpu.cycles = next;
-        }
-        if self.cpu.halted {
+        if self.cpu.attention() && (self.cpu.stopped || self.cpu.halted) && (self.cpu.halted || self.bus.custom.intc.ipl() <= self.cpu.int_mask) {
+            self.idle_skipped += next.saturating_sub(self.cpu.cycles);
             self.cpu.cycles = next;
         }
     }
@@ -445,12 +503,16 @@ impl Machine {
 
     /// Pass Paula's interrupt level to the CPU: a higher level after IPL_DELAY, a lower
     /// one at once.
-    #[inline]
+    #[inline(always)]
     fn update_ipl(&mut self) {
-        let want = self.bus.custom.intc.ipl();
-        if want == self.ipl_want.0 && want == self.ipl_out {
-            return;
+        if self.bus.custom.intc.key() != self.ipl_settled {
+            self.change_ipl();
         }
+    }
+
+    #[inline(never)]
+    fn change_ipl(&mut self) {
+        let want = self.bus.custom.intc.ipl();
         let now = self.cpu.cycles;
         if want != self.ipl_want.0 {
             self.ipl_want = (want, now);
@@ -459,6 +521,7 @@ impl Machine {
             self.ipl_out = want;
             self.cpu.set_ipl(want);
         }
+        self.ipl_settled = if want == self.ipl_out { self.bus.custom.intc.key() } else { u32::MAX };
     }
 
     /// Run one PAL frame (313 lines, or 312 for a short frame).
@@ -468,6 +531,38 @@ impl Machine {
             let t = self.sched.next_time().unwrap_or(self.cpu.cycles + CPU_PER_LINE);
             self.run_until(t);
         }
+    }
+
+    /// `run_frame` at Max: as fast as the game has use for (see `wanted_speed`) and the PC
+    /// can do in `budget` seconds (MAX_BUDGET), looking at its clock every few lines (see
+    /// `pace`).
+    pub fn run_frame_max(&mut self, budget: f64) {
+        let start = std::time::Instant::now();
+        let start_frame = self.frame;
+        let (cycles, idle) = (self.cpu.cycles, self.idle_skipped);
+        let (mut then, mut from) = (0.0, self.line);
+        let (mut sum, mut looks) = (0u64, 0);
+        while self.frame == start_frame && !self.hit_break {
+            let t = self.sched.next_time().unwrap_or(self.cpu.cycles + CPU_PER_LINE);
+            self.run_until(t);
+            if self.line >= from + PACE_LINES {
+                let now = start.elapsed().as_secs_f64();
+                let per_line = (now - then) / (self.line - from) as f64;
+                let speed = pace(self.cpu_speed, per_line, (budget - now).max(0.0), 313u64.saturating_sub(self.line));
+                self.cpu_speed = speed.min(self.max_wanted);
+                (then, from) = (now, self.line);
+                sum += self.cpu_speed as u64;
+                looks += 1;
+            }
+        }
+        self.max_speed_now = (sum / looks.max(1)).max(CPU_SPEED as u64) as u32;
+        let share = (self.idle_skipped - idle) as f64 / (self.cpu.cycles - cycles).max(1) as f64;
+        self.max_idle += (share - self.max_idle) / 16.0;
+        // (`back` has the frame before.)
+        let new = if self.framebuffer != self.back { 1.0 } else { 0.0 };
+        self.max_pictures += (new - self.max_pictures) / 16.0;
+        // (Not far beyond what the PC is managing, to be there when it can do more.)
+        self.max_wanted = wanted_speed(self.max_wanted.min(self.max_speed_now * 5 / 4), self.max_idle, self.max_pictures);
     }
 
     fn handle(&mut self, ev: (u64, Event)) {
@@ -578,9 +673,38 @@ struct IdleMark {
     pc: u32,
     d: [u32; 8],
     a: [u32; 8],
-    sr: u16,
+    /// SR.
+    flags: u16,
     cycles: u64,
     instructions: u64,
+}
+
+/// Dividing the CPU's own clocks by its speed (`Machine::cpu_speed`), every instruction:
+/// by multiplying, for the few clocks an instruction takes.
+#[derive(Clone, Copy)]
+struct Scale {
+    speed: u64,
+    /// 2^32 / speed, rounded up.
+    inverse: u64,
+}
+
+impl Scale {
+    fn new(speed: u32) -> Self {
+        let speed = speed.max(1) as u64;
+        Scale { speed, inverse: (1 << 32) / speed + 1 }
+    }
+
+    /// (n / speed, n % speed).
+    #[inline(always)]
+    fn divide(self, n: u64) -> (u64, u64) {
+        // Exact while n x speed is under 2^32.
+        if n < 1 << 16 {
+            let q = n * self.inverse >> 32;
+            (q, n - q * self.speed)
+        } else {
+            (n / self.speed, n % self.speed)
+        }
+    }
 }
 
 /// Frames of a layout a picture on black is watched before it is centred.
@@ -660,7 +784,18 @@ impl Machine {
     /// the game goes), while the CPU runs as a stock A1200's, busy screens slowing it as
     /// on the real machine. Can change at any time.
     pub fn set_stock(&mut self, on: bool) {
-        self.bus.stock = on;
+        self.bus.set_stock(on);
+    }
+
+    /// A quicker way to chip RAM (or not), for the frontend's Max speed. An accelerator's
+    /// CPU usually takes two memory cycles for each access, through the trapdoor slot, and
+    /// at hundreds of MHz spends most of its time waiting for them. With this it takes one,
+    /// as the A1200's own CPU does, and a write is handed over for the chip bus to finish
+    /// while the CPU goes on (until its next access), as cards with a write buffer do.
+    /// Accesses still wait for slots free of DMA, and the custom chips and CIAs are as slow
+    /// as ever, so what they do keeps its time. Can change at any time.
+    pub fn set_quick_bus(&mut self, on: bool) {
+        self.bus.quick = on;
     }
 
     /// Relative mouse movement in Amiga counter units.
@@ -817,7 +952,10 @@ impl Machine {
         let mut m = Machine::new(self.bus.kick.clone());
         m.cpu_speed = self.cpu_speed;
         m.narrow_bus = self.narrow_bus;
-        m.bus.stock = self.bus.stock;
+        m.bus.set_stock(self.bus.stock());
+        m.bus.quick = self.bus.quick;
+        (m.max_speed_now, m.max_wanted) = (self.max_speed_now, self.max_wanted);
+        (m.max_idle, m.max_pictures) = (self.max_idle, self.max_pictures);
         // The game's floppies (a snapshot keeps only those written to).
         m.bus.floppy.disks = self.bus.floppy.disks.clone();
         r.tag(b"MACH")?;
@@ -935,24 +1073,76 @@ mod faster_tests {
     use super::*;
 
     #[test]
-    fn faster_follows_the_time_a_frame_takes() {
-        // Time to spare: up a little each frame, up to the top speed.
+    fn dividing_by_the_speed_is_exact() {
+        for speed in 1..2000u32 {
+            let scale = Scale::new(speed);
+            let s = speed as u64;
+            for n in (0..70_000u64).step_by(37).chain([65_535, 65_536, s, s - 1, s * 2, s * 20 - 1]) {
+                assert_eq!(scale.divide(n), (n / s, n % s), "{n} / {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn max_follows_the_time_the_pc_takes() {
+        // Time to spare: up a little at each look, up to the top speed (1120 MHz).
         let mut s = CPU_SPEED;
         for _ in 0..200 {
-            s = faster_speed(s, 0.002, FASTER_MAX);
+            s = pace(s, 0.00001, 0.01, 200);
         }
-        assert_eq!(s, FASTER_MAX);
-        // 168 MHz at most (3x the usual 56).
-        assert_eq!(FASTER_MAX, 96);
-        assert_eq!(faster_speed(FASTER_MAX, 0.0001, FASTER_MAX), FASTER_MAX);
-        // A lower top speed: held there, and come down to at once.
-        assert_eq!(faster_speed(60, 0.0001, 64), 64);
-        assert_eq!(faster_speed(FASTER_MAX, 0.0001, 64), 64);
-        // A frame far over: straight down to about what fits.
-        assert_eq!(faster_speed(64, FASTER_BUDGET * 1.25, FASTER_MAX), 51);
-        // Never below the usual speed; steady in between.
-        assert_eq!(faster_speed(CPU_SPEED, 1.0, FASTER_MAX), CPU_SPEED);
-        assert_eq!(faster_speed(50, FASTER_BUDGET * 0.95, FASTER_MAX), 50);
-        assert!(faster_speed(50, FASTER_BUDGET * 0.85, FASTER_MAX) > 50, "still room: up");
+        assert_eq!(s, MAX_SPEED);
+        assert_eq!(MAX_SPEED * 56 / CPU_SPEED, 1120);
+        // The rest of the frame needing twice the time left: straight down to what fits.
+        assert_eq!(pace(200, 0.0001, 0.010, 200), 100);
+        // Never below the usual speed, even with the time all gone.
+        assert_eq!(pace(CPU_SPEED, 1.0, 0.0, 100), CPU_SPEED);
+        // Steady when it just fits.
+        assert_eq!(pace(200, 0.000095, 0.010, 100), 200);
+    }
+
+    #[test]
+    fn max_climbs_on_only_for_a_game_that_gains() {
+        let after = |frames: u32, from: u32, idle: f64, pictures: f64| (0..frames).fold(from, |s, _| wanted_speed(s, idle, pictures));
+        let mhz = |s: u32| s * 56 / CPU_SPEED;
+        // Waiting nearly all the time, a picture every frame, or a still one: 168 MHz,
+        // within a second.
+        for (idle, pictures) in [(0.9, 0.5), (0.1, 1.0), (0.1, 0.0)] {
+            assert_eq!(mhz(after(50, CPU_SPEED, idle, pictures)), 168);
+            assert_eq!(mhz(after(500, CPU_SPEED, idle, pictures)), 168);
+        }
+        // Busy, with a new picture every other frame or fewer: on to the top.
+        assert_eq!(after(150, CPU_SPEED, 0.1, 0.5), MAX_SPEED);
+        assert_eq!(after(150, CPU_SPEED, 0.1, 0.1), MAX_SPEED);
+        // But a moment's work in a game that waits doesn't take it far (Alien Breed II
+        // sets up a level in 10 frames or so, and needs it under 390 MHz).
+        assert!(mhz(after(10, MAX_ANY_GAME, 0.0, 0.5)) < 280);
+        // Kept once every frame is new; let go of slowly when there's less to do.
+        assert_eq!(after(100, 400, 0.4, 1.0), 400);
+        assert!(after(50, 400, 0.9, 1.0) > 200);
+        assert_eq!(after(1000, 400, 0.9, 1.0), MAX_ANY_GAME);
+    }
+
+    #[test]
+    fn the_quick_bus_leaves_registers_alone() {
+        use m68030::Bus;
+        let time = |quick: bool, f: &dyn Fn(&mut bus::AmigaBus, &mut u64)| {
+            let mut m = Machine::new(vec![0; 0x80000]);
+            m.set_quick_bus(quick);
+            let mut clock = 0;
+            f(&mut m.bus, &mut clock);
+            clock
+        };
+        // (Past the boot ROM overlay at the bottom of chip RAM.)
+        let read = |b: &mut bus::AmigaBus, c: &mut u64| { b.read32(0x10_0000, c); };
+        let write = |b: &mut bus::AmigaBus, c: &mut u64| b.write32(0x10_0000, 1, c);
+        let writes = |b: &mut bus::AmigaBus, c: &mut u64| (0..4).for_each(|_| b.write32(0x10_0000, 1, c));
+        let colour = |b: &mut bus::AmigaBus, c: &mut u64| b.write16(0xDF_F180, 1, c);
+        assert!(time(true, &read) < time(false, &read));
+        assert!(time(true, &write) < time(true, &read), "handed over");
+        assert!(time(true, &writes) > 3 * time(true, &write), "but one at a time");
+        assert_eq!(time(true, &colour), time(false, &colour));
+        // A read waits for the write before it.
+        let both = |b: &mut bus::AmigaBus, c: &mut u64| { write(b, c); read(b, c); };
+        assert!(time(true, &both) > time(true, &read) + 4);
     }
 }

@@ -6,19 +6,20 @@ nothing to configure beyond a few folders: your Kickstart ROMs, WHDLoad, your ga
 (if you have any) your floppy games.
 
 - A1200, AGA chipset, PAL; 2 MB chip RAM + 8 MB fast RAM
-- 68030 (no FPU), its speed set with one slider for every game (green to red, left to
-  right; beside Show WHDLoad options in the list, or in a game with the mouse let go):
-  - **Fixed 7 MHz** at the left end: about an A500's speed, a 68000 on a 16-bit bus
+- 68030 (no FPU), its speed set for every game with three buttons (beside Show
+  WHDLoad options in the list, or in a game with the mouse let go):
+  - **7 MHz** (fixed): about an A500's speed, a 68000 on a 16-bit bus
     (SysInfo: about 537 Dhrystones vs 528-539 on a real A500 or A600), for older games
     that run too fast even at 14 MHz. The overall speed, not cycle-exact timing.
-  - **Fixed 14 MHz** next: a stock A1200, memory as slow as chip RAM
+  - **14 MHz** (fixed): a stock A1200, memory as slow as chip RAM
     (SysInfo: 1695 Dhrystones vs 1710 on a real one), for games that run too fast.
-  - **Dynamic**, shown as **Up to 56 MHz** (the setting at first), then 70 and so on
-    in 14 MHz steps up to **168 MHz** at the right end: from 56 MHz up to that top speed, rising while the PC
-    has time to spare each frame and backing off before sound or picture would
-    suffer. 3D games draw more frames; chip RAM, custom chips and CIAs keep real
-    timing, so music, DMA and the 50 Hz frame are unchanged. In a game the speed just
-    now follows in brackets.
+  - **Max** (the setting at first): as fast as your PC keeps up with.
+    Every game climbs from 56 to 168 MHz; one that would show more pictures with more
+    speed (3D games above all) goes on climbing, up to 1120 MHz. The PC's clock is looked
+    at many times a frame, so it backs off before sound or picture would suffer. The CPU
+    also gets a quicker way to chip RAM (one memory cycle an access, as an A1200's own CPU
+    has, and a write buffer). DMA, custom chips and CIAs keep real timing, so music, timers
+    and the 50 Hz frame are unchanged. In a game the speed just now follows in brackets.
 - Chip-bus sharing between CPU, copper and bitplanes, display changes placed along the
   line, full sprite collisions, Gayle IDE
 - Three snapshot slots per game, saves and high scores written back to the game folder
@@ -89,7 +90,7 @@ timer.
 
 **In a game**
 - Middle mouse button lets the mouse go: back, restart, snapshot save/load,
-  window/full screen, close, volume, and the speed slider appear.
+  window/full screen, close, volume, and the speed buttons appear.
 - Joystick (port 2): an Xbox-style controller (D-pad or left stick, A fire, B second
   button) or keypad 8/5/4/6 with 0 and `.` for the buttons. Both can be remapped in
   the Controls menu, whose second profile, **WASD**, moves with W/A/S/D and fires

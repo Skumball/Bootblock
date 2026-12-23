@@ -4,7 +4,7 @@
 /// CPU clocks the access takes, including any wait for chipset DMA slots. Misaligned
 /// word and long accesses are legal on the 68030; the bus is responsible for splitting
 /// them if the underlying device needs it.
-pub trait Bus {
+pub trait Bus: 'static {
     fn read8(&mut self, addr: u32, clock: &mut u64) -> u8;
     fn read16(&mut self, addr: u32, clock: &mut u64) -> u16;
     fn read32(&mut self, addr: u32, clock: &mut u64) -> u32;

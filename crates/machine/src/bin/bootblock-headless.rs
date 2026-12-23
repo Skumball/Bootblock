@@ -26,6 +26,8 @@
 //! --type TEXT@N    type TEXT on the Amiga keyboard at frame N (\\n for Return)
 //! --key HEX@A-B    hold an Amiga key (raw code, e.g. 60 = left Shift) from frame A to B
 //! --whdload-options  open WHDLoad's splash/options window (needs a click on Start)
+//! AMIGA_FPS_LOG=1 prints every 50 frames the different pictures shown, where the CPU's
+//!   time went (chip bus, idle loops, its own work) and how long the emulation took.
 //! AMIGA_AUD_TRACE=1 logs audio register writes (frame, line, PC).
 //! AMIGA_WHDLOAD_ARGS="CUSTOM1=1" adds WHDLoad options to the game's own (a slave's
 //!   choices, e.g. skipping a long intro, are listed in it as "C1:B:Skip introduction").
@@ -377,13 +379,21 @@ fn main() {
     // The window's view of the picture, for screenshots.
     let mut view = machine::view::AutoView::new(machine::SCREEN_W as u32, machine::SCREEN_H as u32);
     // AMIGA_FPS_LOG=1 prints, every second, how many different pictures were shown.
-    let mut fps_log = std::env::var_os("AMIGA_FPS_LOG").map(|_| FpsLog::default());
+    let mut fps_log = std::env::var_os("AMIGA_FPS_LOG").map(|_| FpsLog { max: std::env::var_os("AMIGA_MAX").is_some(), ..Default::default() });
     // AMIGA_CPU_SPEED=1 (or 1.5, 3...) runs the CPU at that multiple of a 28 MHz 68030
     // instead of the built-in 2x, for comparisons.
     if let Some(x) = std::env::var("AMIGA_CPU_SPEED").ok().and_then(|v| v.parse::<f64>().ok()) {
         m.cpu_speed = (x * 16.0).round().max(1.0) as u32;
     }
-    let faster = std::env::var_os("AMIGA_FASTER").is_some();
+    let mut state_hash = std::env::var("AMIGA_STATE_HASH").ok().and_then(|v| v.parse().ok()).map(|every| StateHash { every, hash: 0 });
+    // AMIGA_MAX=1: the frontend's Max speed (the CPU speed follows the time taken); its
+    // speed is printed with AMIGA_FPS_LOG.
+    // AMIGA_MAX=0.5: with half a second a frame, say, for a PC that is never too slow.
+    let faster = std::env::var("AMIGA_MAX").ok().map(|v| v.parse::<f64>().ok().filter(|&b| b < 1.0).unwrap_or(machine::MAX_BUDGET));
+    // AMIGA_QUICK_BUS=1: Max's quicker way to chip RAM, at a fixed speed (AMIGA_SPEED).
+    if faster.is_some() || std::env::var_os("AMIGA_QUICK_BUS").is_some() {
+        m.set_quick_bus(true);
+    }
     // AMIGA_STOCK=1: stock A1200 timing (as the frontend's Fixed 14 MHz, with AMIGA_SPEED=7).
     if std::env::var_os("AMIGA_STOCK").is_some() {
         m.set_stock(true);
@@ -409,7 +419,7 @@ fn main() {
         first = n + 1;
     }
     // AMIGA_SPEED=n: a fixed CPU speed in sixteenths of a 28 MHz 68030 (32 = the usual
-    // 56 MHz), for timing and profiling Dynamic's higher speeds.
+    // 56 MHz), for timing and profiling higher speeds.
     if let Some(v) = std::env::var("AMIGA_SPEED").ok().and_then(|v| v.parse().ok()) {
         m.cpu_speed = v;
     }
@@ -449,15 +459,13 @@ fn main() {
             }
         }
         let ft = Instant::now();
-        // AMIGA_FASTER=1: the frontend's Dynamic speed (CPU speed follows the time
-        // each frame takes); its speed is printed with AMIGA_FPS_LOG.
-        if faster {
-            let t = Instant::now();
-            m.run_frame();
-            m.cpu_speed = machine::faster_speed(m.cpu_speed, t.elapsed().as_secs_f64(), machine::FASTER_MAX);
+        let t = Instant::now();
+        if let Some(budget) = faster {
+            m.run_frame_max(budget);
         } else {
             m.run_frame();
         }
+        let took = t.elapsed().as_secs_f64();
         ran += 1;
         for &(n, f) in &inserts {
             if f == i {
@@ -494,7 +502,10 @@ fn main() {
             }
         }
         if let Some(log) = fps_log.as_mut() {
-            log.frame(&m, ran);
+            log.frame(&m, ran, took);
+        }
+        if let Some(h) = state_hash.as_mut() {
+            h.frame(&m, i);
         }
         if wav_path.is_some() {
             audio.extend(m.bus.paula.out.drain(..));
@@ -840,16 +851,51 @@ fn reg_name(addr: u32) -> &'static str {
 }
 
 /// Pictures shown per second (see AMIGA_FPS_LOG).
+/// AMIGA_STATE_HASH=n: every n frames, a hash of the machine as a game sees it (the CPU,
+/// its clock, chip and fast RAM) and all the pictures and sound so far, to check that a
+/// change meant only to make the emulation faster changes nothing else.
+struct StateHash {
+    every: u64,
+    hash: u64,
+}
+
+impl StateHash {
+    fn add(&mut self, words: impl Iterator<Item = u64>) {
+        for w in words {
+            self.hash = (self.hash.rotate_left(5) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn frame(&mut self, m: &Machine, i: u64) {
+        self.add(m.framebuffer.iter().map(|&p| p as u64));
+        self.add(m.bus.paula.out.iter().map(|&p| p as u64));
+        if (i + 1) % self.every == 0 {
+            for ram in [&m.bus.chip, &m.bus.z2] {
+                self.add(ram.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())));
+            }
+            self.add(m.cpu.d.iter().chain(&m.cpu.a).map(|&v| v as u64));
+            self.add([m.cpu.pc as u64, m.cpu.sr() as u64, m.cpu.cycles, m.cpu.instructions].into_iter());
+            println!("state f={} {:016x} pc {:08X} instructions {}", i + 1, self.hash, m.cpu.pc, m.cpu.instructions);
+        }
+    }
+}
+
 #[derive(Default)]
 struct FpsLog {
     last_hash: u64,
     pictures: u32,
     last_wait: u64,
     last_cycles: u64,
+    last_idle: u64,
+    last_instructions: u64,
+    max: bool,
+    /// Seconds spent emulating since the last line, and the slowest frame's.
+    took: f64,
+    slowest: f64,
 }
 
 impl FpsLog {
-    fn frame(&mut self, m: &Machine, ran: u64) {
+    fn frame(&mut self, m: &Machine, ran: u64, took: f64) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         m.framebuffer.hash(&mut h);
@@ -858,12 +904,23 @@ impl FpsLog {
             self.pictures += 1;
             self.last_hash = hash;
         }
+        self.took += took;
+        self.slowest = self.slowest.max(took);
         if ran % 50 == 0 {
             let (w, c) = (m.bus.bus_wait, m.cpu.cycles);
-            let share = (w - self.last_wait) as f64 * 100.0 / (c - self.last_cycles).max(1) as f64;
-            (self.last_wait, self.last_cycles) = (w, c);
-            println!("fps f={ran} chip-bus {share:.0}% pictures/s {} speed {:.1}x", self.pictures, m.cpu_speed as f64 / 16.0);
-            self.pictures = 0;
+            let share = |n: u64| n as f64 * 100.0 / (c - self.last_cycles).max(1) as f64;
+            let (bus, idle) = (share(w - self.last_wait), share(m.idle_skipped - self.last_idle));
+            println!(
+                "fps f={ran} pictures/s {} chip-bus {bus:.0}% idle {idle:.0}% own {:.0}% speed {:.1}x host ms/frame {:.2} max {:.2} instr/frame {}k",
+                self.pictures,
+                100.0 - bus - idle,
+                if self.max { m.max_speed_now } else { m.cpu_speed } as f64 / 16.0,
+                self.took * 20.0,
+                self.slowest * 1000.0,
+                (m.cpu.instructions - self.last_instructions) / 50_000,
+            );
+            (self.last_wait, self.last_cycles, self.last_idle, self.last_instructions) = (w, c, m.idle_skipped, m.cpu.instructions);
+            (self.pictures, self.took, self.slowest) = (0, 0.0, 0.0);
         }
     }
 }

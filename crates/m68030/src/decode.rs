@@ -125,7 +125,7 @@ const MEM_ALT: u16 = ALT & !0b11;
 const CTRL_ALT: u16 = 1 << 2 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8;
 
 #[inline]
-fn ea_bit(op: u16) -> u16 {
+const fn ea_bit(op: u16) -> u16 {
     let mode = (op >> 3) & 7;
     let reg = op & 7;
     if mode < 7 {
@@ -138,15 +138,16 @@ fn ea_bit(op: u16) -> u16 {
 }
 
 #[inline]
-fn ea_ok(op: u16, class: u16) -> bool {
+const fn ea_ok(op: u16, class: u16) -> bool {
     ea_bit(op) & class != 0
 }
 
-pub fn build_table() -> Box<[Op]> {
+#[cfg(test)]
+fn build_table() -> Box<[Op]> {
     (0..=0xFFFFu32).map(|op| decode(op as u16)).collect::<Vec<_>>().into_boxed_slice()
 }
 
-pub fn decode(op: u16) -> Op {
+pub const fn decode(op: u16) -> Op {
     let mode = (op >> 3) & 7;
     let size_bits = (op >> 6) & 3;
     match op >> 12 {
@@ -171,7 +172,7 @@ pub fn decode(op: u16) -> Op {
             if size_bits == 3 {
                 if mode == 1 {
                     Op::Dbcc
-                } else if mode == 7 && (2..=4).contains(&(op & 7)) {
+                } else if mode == 7 && op & 7 >= 2 && op & 7 <= 4 {
                     Op::Trapcc
                 } else if ea_ok(op, DATA_ALT) {
                     Op::Scc
@@ -293,7 +294,7 @@ pub fn decode(op: u16) -> Op {
     }
 }
 
-fn decode_line0(op: u16, mode: u16, size_bits: u16) -> Op {
+const fn decode_line0(op: u16, mode: u16, size_bits: u16) -> Op {
     match op {
         0x003C => return Op::OriCcr,
         0x007C => return Op::OriSr,
@@ -343,7 +344,7 @@ fn decode_line0(op: u16, mode: u16, size_bits: u16) -> Op {
     }
 }
 
-fn decode_line4(op: u16, mode: u16, size_bits: u16) -> Op {
+const fn decode_line4(op: u16, mode: u16, size_bits: u16) -> Op {
     match op {
         0x4AFC => return Op::Illegal,
         0x4E70 => return Op::Reset,
