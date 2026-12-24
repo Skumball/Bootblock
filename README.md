@@ -15,11 +15,11 @@ nothing to configure beyond a few folders: your Kickstart ROMs, WHDLoad, your ga
     (SysInfo: 1695 Dhrystones vs 1710 on a real one), for games that run too fast.
   - **Max** (the setting at first): as fast as your PC keeps up with.
     Every game climbs from 56 to 168 MHz; one that would show more pictures with more
-    speed (3D games above all) goes on climbing, up to 1120 MHz. The PC's clock is looked
+    speed (3D games above all) goes on climbing, up to 336 MHz. The PC's clock is looked
     at many times a frame, so it backs off before sound or picture would suffer. The CPU
     also gets a quicker way to chip RAM (one memory cycle an access, as an A1200's own CPU
     has, and a write buffer). DMA, custom chips and CIAs keep real timing, so music, timers
-    and the 50 Hz frame are unchanged. In a game the speed just now follows in brackets.
+    and the 50 Hz frame are unchanged.
 - Chip-bus sharing between CPU, copper and bitplanes, display changes placed along the
   line, full sprite collisions, Gayle IDE
 - Three snapshot slots per game, saves and high scores written back to the game folder

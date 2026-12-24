@@ -134,10 +134,10 @@ pub const CPU_SPEED_A500: u32 = 2;
 
 /// The frontend's Max speed (`Machine::run_frame_max`): the CPU as fast as the PC keeps up
 /// with. Any game climbs from the usual 56 MHz to 168; one that goes on using the CPU (3D
-/// ones above all) climbs on, to 20 times the usual at most. How much of a frame's 20 ms
+/// ones above all) climbs on, to 336 MHz at most. How much of a frame's 20 ms
 /// the emulation may take, leaving the rest for showing the picture and playing the sound.
 pub const MAX_BUDGET: f64 = 0.015;
-pub const MAX_SPEED: u32 = CPU_SPEED * 20;
+pub const MAX_SPEED: u32 = CPU_SPEED * 6;
 const MAX_ANY_GAME: u32 = CPU_SPEED * 3;
 
 /// Max: how fast a game could do with the CPU next frame, from this one's, how much of its
@@ -145,9 +145,10 @@ const MAX_ANY_GAME: u32 = CPU_SPEED * 3;
 /// (0 to 1 each). Not simply flat out: most games wait for the next frame and wouldn't show
 /// the difference, and some can't take it. Alien Breed II queues up to 24 rows of a new
 /// level a frame for its display, and loses the rest if the CPU draws more (from about
-/// 390 MHz up). So past 168 MHz it climbs only for a game with pictures to gain, one that
-/// draws new ones but not every frame, and steadily, over a second or two. (Nor for one that
-/// waits half the time: at every second frame it would have made every frame already.)
+/// 390 MHz up), hence the ceiling of 336 MHz (MAX_SPEED). Past 168 MHz it climbs only for
+/// a game with pictures to gain, one that draws new ones but not every frame, and steadily,
+/// over a second or two. (Nor for one that waits half the time: at every second frame it
+/// would have made every frame already.)
 fn wanted_speed(speed: u32, idle: f64, pictures: f64) -> u32 {
     let still = pictures < 0.04;
     let up = speed as f64 * 1.03 + 1.0;
@@ -1085,19 +1086,19 @@ mod faster_tests {
 
     #[test]
     fn max_follows_the_time_the_pc_takes() {
-        // Time to spare: up a little at each look, up to the top speed (1120 MHz).
+        // Time to spare: up a little at each look, up to the top speed (336 MHz).
         let mut s = CPU_SPEED;
         for _ in 0..200 {
             s = pace(s, 0.00001, 0.01, 200);
         }
         assert_eq!(s, MAX_SPEED);
-        assert_eq!(MAX_SPEED * 56 / CPU_SPEED, 1120);
+        assert_eq!(MAX_SPEED * 56 / CPU_SPEED, 336);
         // The rest of the frame needing twice the time left: straight down to what fits.
-        assert_eq!(pace(200, 0.0001, 0.010, 200), 100);
+        assert_eq!(pace(160, 0.0001, 0.010, 200), 80);
         // Never below the usual speed, even with the time all gone.
         assert_eq!(pace(CPU_SPEED, 1.0, 0.0, 100), CPU_SPEED);
         // Steady when it just fits.
-        assert_eq!(pace(200, 0.000095, 0.010, 100), 200);
+        assert_eq!(pace(160, 0.000095, 0.010, 100), 160);
     }
 
     #[test]
@@ -1117,9 +1118,9 @@ mod faster_tests {
         // sets up a level in 10 frames or so, and needs it under 390 MHz).
         assert!(mhz(after(10, MAX_ANY_GAME, 0.0, 0.5)) < 280);
         // Kept once every frame is new; let go of slowly when there's less to do.
-        assert_eq!(after(100, 400, 0.4, 1.0), 400);
-        assert!(after(50, 400, 0.9, 1.0) > 200);
-        assert_eq!(after(1000, 400, 0.9, 1.0), MAX_ANY_GAME);
+        assert_eq!(after(100, 160, 0.4, 1.0), 160);
+        assert!(after(10, 160, 0.9, 1.0) > 130);
+        assert_eq!(after(1000, 160, 0.9, 1.0), MAX_ANY_GAME);
     }
 
     #[test]

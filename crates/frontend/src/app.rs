@@ -453,8 +453,6 @@ struct App {
     game_speed_buttons: [RECT; 3],
     /// The Controls menu, while it's open.
     controls_menu: Option<ControlsMenu>,
-    /// The Max speed shown in a game (when it was read, sixteenths of 28 MHz).
-    fast_shown: Option<(f64, u32)>,
     /// A snapshot slot whose cross was clicked: its "Delete?" button shows until the next
     /// click.
     delete_confirm: Option<(SlotPlace, usize)>,
@@ -1159,13 +1157,13 @@ unsafe fn fill_circle(dc: HDC, cx: i32, cy: i32, r: i32, brush: HBRUSH) {
 }
 
 /// Where the speed row goes and how it looks: in the list's header, or in a game (smaller,
-/// on a panel of its own, with Max's speed just now after it).
+/// on a panel of its own).
 #[derive(Clone, Copy)]
 enum SpeedRow {
     /// Its left and top, and where it must end by.
     Header { left: i32, top: i32, right: i32 },
-    /// Its panel's left and bottom, and Max's speed now in MHz.
-    Game { left: i32, bottom: i32, now: Option<u32> },
+    /// Its panel's left and bottom.
+    Game { left: i32, bottom: i32 },
 }
 
 /// The speed row: one button for each speed, joined in a strip, the chosen one filled in and
@@ -1197,20 +1195,13 @@ unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, li
             let w = (row_h * 9 + line).min(right - l);
             RECT { left: l, top, right: l + w, bottom: top + row_h }
         }
-        SpeedRow::Game { left, bottom, now } => {
+        SpeedRow::Game { left, bottom } => {
             let pad = row_h / 5;
             let l = left + pad;
             let strip = RECT { left: l, top: bottom - pad - row_h * 7 / 8, right: l + row_h * 6 + line, bottom: bottom - pad };
-            let now = now.map(|n| format!("({n} MHz)"));
-            let gap = row_h / 4;
-            let end = strip.right + now.as_ref().map_or(0, |t| gap + width(t));
-            let panel = CreateSolidBrush(rgb(0x22, 0x32, 0x5C));
-            FillRect(dc, &RECT { left, top: strip.top - pad, right: end + pad, bottom }, panel);
+            let panel = CreateSolidBrush(FOOTER_BG);
+            FillRect(dc, &RECT { left, top: strip.top - pad, right: strip.right + pad, bottom }, panel);
             DeleteObject(panel);
-            if let Some(t) = &now {
-                SetTextColor(dc, rgb(0x90, 0xA0, 0xC0));
-                text(strip.right + gap, (strip.top + strip.bottom) / 2, t);
-            }
             strip
         }
     };
@@ -1264,12 +1255,6 @@ fn speed_text(speed: Speed) -> &'static str {
         Speed::Fixed => "14 MHz",
         Speed::Max => "Max",
     }
-}
-
-/// A CPU speed in sixteenths of 28 MHz, in the round figures used everywhere: the usual
-/// 2x 28.375 MHz is "56".
-fn mhz_now(sixteenths: u32) -> String {
-    format!("{:.0}", sixteenths as f64 * 56.0 / machine::CPU_SPEED as f64)
 }
 
 /// A snapshot slot's picture, as large as fits `r` at its own shape, on `empty` (all of
@@ -1719,29 +1704,15 @@ impl App {
         self.session.is_some() && self.mouse_released
     }
 
-    /// Max's speed now (updated once a second as it moves frame to frame), if the game
-    /// runs at Max.
-    fn max_now(&mut self) -> Option<u32> {
-        let chosen = self.cfg.speed;
-        let fast_now = self.session.as_ref().filter(|_| chosen == Speed::Max).map(|s| s.m.max_speed_now);
-        let t = now(self.qpc_freq);
-        if self.fast_shown.is_none_or(|(at, _)| t - at >= 1.0) || fast_now.is_none() {
-            self.fast_shown = fast_now.map(|v| (t, v));
-        }
-        self.fast_shown.map(|(_, v)| v)
-    }
-
-    /// In a game, bottom left: the speed buttons (the same setting as the list's), with
-    /// Max's speed just now after it.
+    /// In a game, bottom left: the speed buttons (the same setting as the list's).
     unsafe fn draw_game_speed(&mut self, dc: HDC, h: i32) {
         let row_h = self.layout().0;
         let chosen = self.cfg.speed;
-        let now = self.max_now().and_then(|v| mhz_now(v).parse().ok());
         let lit = match self.hover {
             Hover::Speed(s) if self.mouse_released => Some(s),
             _ => None,
         };
-        let place = SpeedRow::Game { left: row_h * 2 / 3, bottom: h - row_h / 2, now };
+        let place = SpeedRow::Game { left: row_h * 2 / 3, bottom: h - row_h / 2 };
         self.game_speed_buttons = draw_speed_row(dc, place, row_h, chosen, lit);
     }
 
@@ -2477,8 +2448,6 @@ impl App {
             s.set_speed(speed);
         }
         self.cfg.save(&self.exe_dir).ok();
-        // The speed shown in a game is the one now, not a second old.
-        self.fast_shown = None;
         self.redraw = true;
     }
 
@@ -4920,7 +4889,7 @@ const ABOUT: &[&str] = &[
     "first.",
     "",
     "Untrap the mouse and open the in-game UI with",
-    "MMB.",
+    "MMB. F12 exits the game and returns to this screen.",
     "",
     "Floppies work too so keep games in their own folder",
     "and name files as Disk 1, Disk 2 etc and Bootblock will",
@@ -5050,7 +5019,6 @@ pub fn run() {
 
         game_speed_buttons: [RECT::default(); 3],
         controls_menu: None,
-        fast_shown: None,
         delete_confirm: None,
         doc_files: None,
         doc_buttons: [RECT::default(); 2],
@@ -5229,8 +5197,6 @@ mod speed_label_tests {
     #[test]
     fn speed_names() {
         assert_eq!(SPEEDS.map(speed_text), ["7 MHz", "14 MHz", "Max"]);
-        assert_eq!(mhz_now(machine::MAX_SPEED), "1120");
-        assert_eq!(mhz_now(machine::CPU_SPEED), "56");
     }
 
     /// The speed buttons fill their strip side by side, and only a click on one chooses it.
