@@ -1,23 +1,24 @@
 # Build Bootblock.exe with profile-guided optimisation (PGO).
 #
 # The compiler first builds an instrumented copy of the emulator, which plays your own
-# WHDLoad games for a minute each without a window and records which code paths are hot.
+# WHDLoad games without a window, a minute each (of Amiga time) at each speed setting
+# (7 MHz, 14 MHz and Max), and records which code paths are hot.
 # It then builds Bootblock.exe again using that record. The result runs the same games
 # identically, using about a quarter less CPU time.
 #
 # Usage (from this folder, in PowerShell):
 #   .\pgo-build.ps1                          # folders from target\release\bootblock.cfg
 #   .\pgo-build.ps1 -Roms D:\Amiga\ROMs -WHDLoad D:\Amiga\WHDLoad -Games D:\Amiga\Games
-# Optional: -Count 24 (games to play), -Frames 3000 (frames per game, 50 = one second).
+# Optional: -Count 12 (games to play), -Frames 3000 (frames per game and speed, 50 = one second).
 #
-# Needs rustup (it adds the llvm-tools component once). Takes a few minutes. A later
+# Needs rustup (it adds the llvm-tools component once). Takes several minutes. A later
 # plain "cargo build --release" builds without PGO again.
 
 param(
     [string]$Roms,
     [string]$WHDLoad,
     [string]$Games,
-    [int]$Count = 24,
+    [int]$Count = 12,
     [int]$Frames = 3000
 )
 
@@ -54,6 +55,11 @@ $hostTriple = ((rustc -vV) | Select-String '^host: (.+)$').Matches[0].Groups[1].
 $profdata = Join-Path $sysroot "lib\rustlib\$hostTriple\bin\llvm-profdata.exe"
 if (-not (Test-Path $profdata)) { throw "llvm-profdata not found at $profdata" }
 
+# The emulator's speed variables, cleared between runs and at the end.
+function Clear-SpeedVariables {
+    Remove-Item Env:\AMIGA_A500, Env:\AMIGA_STOCK, Env:\AMIGA_SPEED, Env:\AMIGA_MAX -ErrorAction SilentlyContinue
+}
+
 $data = Join-Path $PSScriptRoot 'target\pgo-data'
 $merged = Join-Path $PSScriptRoot 'target\pgo.profdata'
 try {
@@ -66,12 +72,25 @@ try {
 
     # 2. Play the games: press fire now and then and push up, to get past title screens.
     $gen = Join-Path $PSScriptRoot 'target\pgo-gen\release\bootblock-headless.exe'
+    # Each speed as Bootblock sets it up, told to the emulator by these variables. For Max,
+    # 0.5 (seconds a frame) lets it climb as on a PC that is never too slow, although the
+    # instrumented build is.
+    $speeds = [ordered]@{
+        '7 MHz'  = @{ AMIGA_A500 = '1' }
+        '14 MHz' = @{ AMIGA_STOCK = '1'; AMIGA_SPEED = '7' }
+        'Max'    = @{ AMIGA_MAX = '0.5' }
+    }
     $i = 0
     foreach ($d in $drawers) {
         $i++
-        Write-Host "[$i/$($drawers.Count)] $d"
-        & $gen --kick $kick.FullName --whdload $WHDLoad --game $d --frames $Frames --fire 1000 --fire 2000 --joy u@2200-2600 *> $null
+        foreach ($speed in $speeds.GetEnumerator()) {
+            Write-Host "[$i/$($drawers.Count)] $($speed.Key): $d"
+            Clear-SpeedVariables
+            foreach ($v in $speed.Value.GetEnumerator()) { Set-Item "Env:\$($v.Key)" $v.Value }
+            & $gen --kick $kick.FullName --whdload $WHDLoad --game $d --frames $Frames --fire 1000 --fire 2000 --joy u@2200-2600 *> $null
+        }
     }
+    Clear-SpeedVariables
 
     # 3. Merge the record and build Bootblock.exe with it.
     & $profdata merge -o $merged $data
@@ -83,4 +102,5 @@ try {
 }
 finally {
     Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    Clear-SpeedVariables
 }

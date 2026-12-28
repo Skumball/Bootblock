@@ -788,13 +788,13 @@ impl Machine {
         self.bus.set_stock(on);
     }
 
-    /// A quicker way to chip RAM (or not), for the frontend's Max speed. An accelerator's
-    /// CPU usually takes two memory cycles for each access, through the trapdoor slot, and
-    /// at hundreds of MHz spends most of its time waiting for them. With this it takes one,
-    /// as the A1200's own CPU does, and a write is handed over for the chip bus to finish
-    /// while the CPU goes on (until its next access), as cards with a write buffer do.
-    /// Accesses still wait for slots free of DMA, and the custom chips and CIAs are as slow
-    /// as ever, so what they do keeps its time. Can change at any time.
+    /// A quicker way to chip RAM (or not), for the frontend's Max speed: a write is handed
+    /// over for the chip bus to finish while the CPU goes on (until its next access), as
+    /// accelerator cards with a write buffer do. Each access still takes such a card's two
+    /// memory cycles, through the trapdoor slot (at one, as the A1200's own CPU takes, a
+    /// fast CPU gets some games' drawing out of step: Ruff 'n' Tumble loses its hero), and
+    /// waits for slots free of DMA; the custom chips and CIAs are as slow as ever. Can
+    /// change at any time.
     pub fn set_quick_bus(&mut self, on: bool) {
         self.bus.quick = on;
     }
@@ -1138,7 +1138,8 @@ mod faster_tests {
         let write = |b: &mut bus::AmigaBus, c: &mut u64| b.write32(0x10_0000, 1, c);
         let writes = |b: &mut bus::AmigaBus, c: &mut u64| (0..4).for_each(|_| b.write32(0x10_0000, 1, c));
         let colour = |b: &mut bus::AmigaBus, c: &mut u64| b.write16(0xDF_F180, 1, c);
-        assert!(time(true, &read) < time(false, &read));
+        assert_eq!(time(true, &read), time(false, &read), "two memory cycles either way");
+        assert!(time(true, &write) < time(false, &write));
         assert!(time(true, &write) < time(true, &read), "handed over");
         assert!(time(true, &writes) > 3 * time(true, &write), "but one at a time");
         assert_eq!(time(true, &colour), time(false, &colour));

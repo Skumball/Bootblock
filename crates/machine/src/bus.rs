@@ -327,8 +327,10 @@ impl AmigaBus {
                 // A stock A1200's 68020, on the motherboard, takes one memory cycle for
                 // a chip RAM access; an accelerator's CPU, going through the trapdoor
                 // slot, two (SysInfo's chip speed: 10.8 x an A600 on a stock A1200,
-                // about 6 with accelerators, unless `quick`).
-                let n = if (self.stock || self.quick) && region != Region::Custom { 1 } else { 2 };
+                // about 6 with accelerators; `quick` keeps to that too: at one
+                // cycle some games outrun their own drawing, and Ruff 'n' Tumble loses
+                // its hero).
+                let n = if self.stock && region != Region::Custom { 1 } else { 2 };
                 *clock = c * CPU_PER_CCK + n * CPU_PER_CCK;
             }
             Region::Gayle | Region::Autoconfig => {

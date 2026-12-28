@@ -17,8 +17,8 @@ nothing to configure beyond a few folders: your Kickstart ROMs, WHDLoad, your ga
     Every game climbs from 56 to 168 MHz; one that would show more pictures with more
     speed (3D games above all) goes on climbing, up to 336 MHz. The PC's clock is looked
     at many times a frame, so it backs off before sound or picture would suffer. The CPU
-    also gets a quicker way to chip RAM (one memory cycle an access, as an A1200's own CPU
-    has, and a write buffer). DMA, custom chips and CIAs keep real timing, so music, timers
+    also gets a quicker way to chip RAM (a write buffer, so it carries on while a write
+    finishes). DMA, custom chips and CIAs keep real timing, so music, timers
     and the 50 Hz frame are unchanged.
 - Chip-bus sharing between CPU, copper and bitplanes, display changes placed along the
   line, full sprite collisions, Gayle IDE
@@ -106,7 +106,8 @@ timer.
 - Profiles (bottom left of the Controls menu) keep whole sets of controls to switch
   between, say one with a pinball game's flippers on the controller's bumpers: ‹ and ›
   switch, + adds a copy of the one in use, − deletes it, and clicking the name renames
-  it (Enter keeps it). Defaults resets only the profile in use. All are kept in
+  it (Enter keeps it). Right-clicking the Controls button lists them for a quick
+  switch, in the list and in a game. Defaults resets only the profile in use. All are kept in
   `bootblock.cfg`, with the one in use. Kept in `bootblock.cfg`; Defaults puts everything back.
 - Mouse is port 1. Windows keys are the Amiga keys; Delete is Del, End or Insert is Help.
 - In a game, keys are read straight from the keyboard, so several held together all
@@ -159,8 +160,8 @@ cargo test --release
 The program's icon (a white B on blue) is drawn by `crates/frontend/build.rs` and built
 into the .exe with the Microsoft (MSVC) toolchain; nothing else is needed for it.
 
-`pgo-build.ps1` builds with profile-guided optimisation: it plays a couple of dozen of
-your games for a minute each, then rebuilds. Games run identically on about a quarter
+`pgo-build.ps1` builds with profile-guided optimisation: it plays a dozen of
+your games for a minute each at 7 MHz, 14 MHz and Max, then rebuilds. Games run identically on about a quarter
 less CPU time.
 
 The workspace is split into `m68030` (CPU), `chipset` (AGA, Paula, CIAs, Gayle),

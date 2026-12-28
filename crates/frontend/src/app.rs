@@ -33,6 +33,8 @@ enum Event {
     Click { x: i32, y: i32, double: bool },
     MouseMove { x: i32, y: i32 },
     MouseUp,
+    /// The right button let go over the window.
+    RightClick { x: i32, y: i32 },
     Activate(bool),
     Paint,
     Close,
@@ -123,6 +125,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             push(Event::MouseUp);
+            0
+        }
+        WM_RBUTTONUP => {
+            push(Event::RightClick { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 });
             0
         }
         WM_ACTIVATE => {
@@ -1952,6 +1958,60 @@ impl App {
         }
     }
 
+    /// A right click: on the Controls button (in the list, or in a game with the mouse let
+    /// go), a quick list of the profiles.
+    fn right_click(&mut self, x: i32, y: i32) {
+        let r = self.controls_button();
+        let on_button = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        // Behind the Paths menu or an open ReadMe the button doesn't respond.
+        let covered = self.session.is_none() && (self.paths_open || self.doc_panel.is_some());
+        if on_button && !covered && (self.session.is_none() || self.mouse_released) {
+            self.profile_menu(r);
+        }
+    }
+
+    /// The profiles in a list below the Controls button at `button`, the one in use ticked:
+    /// the one picked is used from now on, in the running game too.
+    fn profile_menu(&mut self, button: RECT) {
+        if self.controls_menu.is_some() {
+            // Open as well: a name being typed is kept, and no key is waited for.
+            self.finish_rename(true);
+            if let Some(m) = self.controls_menu.as_mut() {
+                m.waiting = None;
+            }
+        }
+        // The game stands still while the list is open: nothing stays held in it, and the
+        // keys work the list, not the game.
+        if let Some(s) = self.session.as_mut() {
+            s.release_all();
+        }
+        KEYS_FROM_HOOK.with(|f| f.set(false));
+        HOOK_HELD.with(|h| *h.borrow_mut() = [false; 512]);
+        let id = unsafe {
+            let menu = CreatePopupMenu();
+            for (i, (name, _)) in self.cfg.profiles.iter().enumerate() {
+                let flags = if i == self.cfg.profile { MF_STRING | MF_CHECKED } else { MF_STRING };
+                // (A single & would underline the next letter.)
+                let label = wide(&name.replace('&', "&&"));
+                AppendMenuW(menu, flags, i + 1, label.as_ptr());
+            }
+            let mut pt = POINT { x: button.left, y: button.bottom };
+            ClientToScreen(self.hwnd, &mut pt);
+            let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.hwnd, null());
+            DestroyMenu(menu);
+            id
+        };
+        // Keys and clicks meant for the list don't reach what's behind it (the rest, such as
+        // the window having lost the focus, still counts).
+        EVENTS.with(|q| q.borrow_mut().retain(|e| !matches!(e, Event::Key { .. } | Event::Char(_) | Event::Mouse { .. } | Event::Click { .. } | Event::RightClick { .. } | Event::MouseUp)));
+        if id > 0 && id as usize - 1 != self.cfg.profile {
+            self.cfg.switch_profile(id as usize - 1);
+            self.controls_changed();
+        }
+        self.clear_borders = true;
+        self.redraw = true;
+    }
+
     fn toggle_controls_menu(&mut self) {
         if self.controls_menu.take().is_none() {
             self.snap_menu = None;
@@ -2946,6 +3006,7 @@ impl App {
                     }
                 }
             },
+            Event::RightClick { x, y } => self.right_click(x, y),
             Event::MouseUp => {
                 if let Some(d) = self.dragging.take() {
                     unsafe { ReleaseCapture() };
