@@ -40,6 +40,8 @@ pub struct Config {
     /// is kept up to date from `controls` when saved or switched.
     pub profiles: Vec<(String, crate::controls::Controls)>,
     pub profile: usize,
+    /// The favourite games (see `launcher::favourite_key`).
+    pub favourites: Vec<String>,
 }
 
 /// How fast the CPU runs, for every game.
@@ -66,7 +68,7 @@ impl Speed {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { roms: None, whdload: None, games: None, floppies: None, cleared: Vec::new(), last_folder: None, whdload_options: false, volume: 75, windowed: false, window: None, speed: Speed::Max, controls: Default::default(), profiles: vec![("Default".to_string(), Default::default()), ("WASD".to_string(), crate::controls::Controls::wasd())], profile: 0 }
+        Config { roms: None, whdload: None, games: None, floppies: None, cleared: Vec::new(), last_folder: None, whdload_options: false, volume: 75, windowed: false, window: None, speed: Speed::Max, controls: Default::default(), profiles: vec![("Default".to_string(), Default::default()), ("WASD".to_string(), crate::controls::Controls::wasd())], profile: 0, favourites: Vec::new() }
     }
 }
 
@@ -164,10 +166,11 @@ impl Config {
                         c.controls.buttons = b;
                     }
                 }
-                // One line per profile: "profile=Name;joystick keys;its buttons;Amiga keys".
+                // One line per profile: "profile=Name;joystick keys;its buttons;Amiga keys;the
+                // second player's buttons" (the last not in older settings).
                 "profile" => {
-                    let f: Vec<&str> = v.splitn(4, ';').collect();
-                    if let [name, keys, buttons, amiga] = f[..] {
+                    let f: Vec<&str> = v.splitn(5, ';').collect();
+                    if let [name, keys, buttons, amiga, ref rest @ ..] = f[..] {
                         use crate::controls::Controls;
                         let mut ctl = Controls::default();
                         if let (Some(k), Some(b)) = (Controls::parse_list(keys), Controls::parse_list(buttons)) {
@@ -175,6 +178,9 @@ impl Config {
                             ctl.buttons = b;
                         }
                         ctl.amiga = Controls::parse_amiga(amiga);
+                        if let Some(b) = rest.first().and_then(|b| Controls::parse_list(b)) {
+                            ctl.buttons2 = b;
+                        }
                         if !parsed_profiles {
                             c.profiles.clear();
                             parsed_profiles = true;
@@ -182,6 +188,8 @@ impl Config {
                         c.profiles.push((name.trim().to_string(), ctl));
                     }
                 }
+                // One line per favourite.
+                "favourite" => c.favourites.push(v.to_string()),
                 "profile_in_use" => c.profile = v.parse().unwrap_or(0),
                 // Older settings named the Kickstart file itself: use its folder.
                 "kickstart" if c.roms.is_none() => c.roms = Path::new(v).parent().map(Path::to_path_buf),
@@ -261,9 +269,10 @@ impl Config {
         ) + &self
             .current_profiles()
             .iter()
-            .map(|(name, c)| format!("profile={name};{};{};{}\n", c.keys_text(), c.buttons_text(), c.amiga_text()))
+            .map(|(name, c)| format!("profile={name};{};{};{};{}\n", c.keys_text(), c.buttons_text(0), c.amiga_text(), c.buttons_text(1)))
             .collect::<String>()
             + &format!("speed={}\n", self.speed.name().to_ascii_lowercase())
+            + &self.favourites.iter().map(|f| format!("favourite={f}\n")).collect::<String>()
     }
 
     pub fn load(dir: &Path) -> Config {
@@ -376,7 +385,7 @@ mod tests {
 
     #[test]
     fn round_trip_and_old_settings() {
-        let c = Config { roms: Some("C:\\Amiga\\ROMs".into()), whdload: Some("C:\\Amiga\\WHDLoad".into()), games: Some("D:\\Games".into()), floppies: Some("D:\\Floppies".into()), cleared: vec!["roms".into()], last_folder: Some("D:\\Floppies".into()), whdload_options: true, volume: 35, windowed: true, window: Some([-10, 20, 1280, 760]), speed: Speed::Fixed, controls: crate::controls::Controls { keys: [0xE048, 0xE050, 0xE04B, 0xE04D, 0x1D, 0x38], amiga: vec![(0x40, vec![crate::controls::Input::Key(0x39), crate::controls::Input::Button(0x8000)]), (0x20, vec![])], ..Default::default() }, profiles: Vec::new(), profile: 0 };
+        let c = Config { roms: Some("C:\\Amiga\\ROMs".into()), whdload: Some("C:\\Amiga\\WHDLoad".into()), games: Some("D:\\Games".into()), floppies: Some("D:\\Floppies".into()), cleared: vec!["roms".into()], last_folder: Some("D:\\Floppies".into()), whdload_options: true, volume: 35, windowed: true, window: Some([-10, 20, 1280, 760]), speed: Speed::Fixed, controls: crate::controls::Controls { keys: [0xE048, 0xE050, 0xE04B, 0xE04D, 0x1D, 0x38], amiga: vec![(0x40, vec![crate::controls::Input::Key(0x39), crate::controls::Input::Button(0x8000)]), (0x20, vec![])], ..Default::default() }, profiles: Vec::new(), profile: 0, favourites: vec!["AlienBreed2AGA".to_string(), "Liberation/floppy".to_string()] };
         let mut c = c;
         c.profiles = vec![("Default".to_string(), c.controls.clone())];
         assert_eq!(Config::parse(&c.to_text()), c);

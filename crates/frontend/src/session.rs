@@ -21,6 +21,10 @@ pub struct Session {
     max: bool,
     /// The keys that work the joystick (see `key`).
     pub controls: crate::controls::Controls,
+    /// Who has port 1: the mouse, or the second player's controller.
+    port1: crate::pacing::Port1,
+    /// Paused: key presses and mouse movement are left out, not saved up.
+    pub paused: bool,
 }
 
 
@@ -39,14 +43,15 @@ struct Input {
     /// Amiga keys currently held, so they can be released when focus is lost.
     held: Vec<u8>,
     joy_keys: [bool; 6],
-    pad: Pad,
-    /// The controller's buttons last seen (for buttons that type Amiga keys).
-    buttons: u16,
+    /// Each player's controller.
+    pads: [Pad; 2],
+    /// The controllers' buttons last seen (for buttons that type Amiga keys).
+    buttons: [u16; 2],
     mouse_frac: (i32, i32),
     mouse_buttons: (bool, bool),
 }
 
-/// Game controller state for port 2.
+/// A game controller's state: player 1's works port 2, player 2's port 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pad {
     pub connected: bool,
@@ -82,7 +87,7 @@ impl Session {
             m.bus.floppy.load(machine::floppies::load(&game.floppies)?);
             None
         };
-        Ok(Session { m, game: game.clone(), disk, swaps_seen: 0, input: Input::default(), reference: None, whdloads: whdloads.to_vec(), max: false, controls: Default::default() })
+        Ok(Session { m, game: game.clone(), disk, swaps_seen: 0, input: Input::default(), reference: None, whdloads: whdloads.to_vec(), max: false, controls: Default::default(), port1: Default::default(), paused: false })
     }
 
     /// The game's speed, at the start or while it runs: Fixed an A500 (7 MHz) or a stock
@@ -102,11 +107,12 @@ impl Session {
         };
     }
 
-    /// Run one PAL frame. Returns the audio produced (48 kHz stereo, interleaved).
-    pub fn frame(&mut self, audio: &mut Vec<i16>) {
+    /// Run one PAL frame, in the time of one of `share` frames (more than one when
+    /// fast-forwarding). Adds the audio produced (48 kHz stereo, interleaved).
+    pub fn frame(&mut self, audio: &mut Vec<i16>, share: usize) {
         self.apply_joystick();
         if self.max {
-            self.m.run_frame_max(machine::MAX_BUDGET);
+            self.m.run_frame_max(machine::MAX_BUDGET / share.max(1) as f64);
         } else {
             self.m.run_frame();
         }
@@ -161,6 +167,9 @@ impl Session {
         if scancode == keymap::SC_F11 && self.m.bus.floppy.disks.len() > 1 {
             return if pressed { KeyAction::DiskMenu } else { KeyAction::None };
         }
+        if pressed && self.paused {
+            return KeyAction::None;
+        }
         // The joystick's keys work it (and aren't Amiga keys meanwhile).
         if let Some(i) = self.controls.key_action(scancode) {
             self.input.joy_keys[i] = pressed;
@@ -184,14 +193,15 @@ impl Session {
         }
     }
 
-    /// The controller's buttons now: those that type Amiga keys press and let go of them.
-    pub fn set_buttons(&mut self, buttons: u16) {
-        let before = std::mem::replace(&mut self.input.buttons, buttons);
+    /// Player `player`'s controller's buttons now: those that type Amiga keys press and let
+    /// go of them.
+    pub fn set_buttons(&mut self, player: usize, buttons: u16) {
+        let before = std::mem::replace(&mut self.input.buttons[player], buttons);
         let changed = before ^ buttons;
         if changed == 0 {
             return;
         }
-        for (bit, code) in self.controls.amiga_buttons() {
+        for (bit, code) in self.controls.amiga_buttons(player) {
             if changed & bit != 0 {
                 self.amiga_key(code, buttons & bit != 0);
             }
@@ -199,6 +209,9 @@ impl Session {
     }
 
     pub fn mouse(&mut self, dx: i32, dy: i32) {
+        if self.paused || !self.mouse_has_port1(dx.abs().saturating_add(dy.abs()), false) {
+            return;
+        }
         let f = &mut self.input.mouse_frac;
         f.0 += dx;
         f.1 += dy;
@@ -211,14 +224,29 @@ impl Session {
     }
 
     pub fn mouse_buttons(&mut self, left: bool, right: bool) {
-        if self.input.mouse_buttons != (left, right) {
+        let was = self.input.mouse_buttons;
+        if was != (left, right) {
             self.input.mouse_buttons = (left, right);
-            self.m.mouse_buttons(left, right);
+            if self.mouse_has_port1(0, left && !was.0 || right && !was.1) {
+                self.m.mouse_buttons(left, right);
+            }
         }
     }
 
-    pub fn set_pad(&mut self, pad: Pad) {
-        self.input.pad = pad;
+    /// The mouse moved this far or was clicked: has it port 1 (or got it by that)?
+    fn mouse_has_port1(&mut self, by: i32, click: bool) -> bool {
+        let had = !self.port1.pad;
+        let has = self.port1.mouse(by, click);
+        if has && !had {
+            let (left, right) = self.input.mouse_buttons;
+            self.m.mouse_buttons(left, right);
+        }
+        has
+    }
+
+    /// Player `player`'s controller now.
+    pub fn set_pad(&mut self, player: usize, pad: Pad) {
+        self.input.pads[player] = pad;
     }
 
     /// Focus lost: let go of every key and button so nothing sticks.
@@ -227,15 +255,26 @@ impl Session {
             self.m.key(code, false);
         }
         self.input.joy_keys = [false; 6];
-        self.input.buttons = 0;
+        self.input.buttons = [0; 2];
         self.mouse_buttons(false, false);
     }
 
     fn apply_joystick(&mut self) {
         let k = self.input.joy_keys;
-        let p = self.input.pad;
+        let p = self.input.pads[0];
         let (up, down, left, right) = (p.up || k[0], p.down || k[1], p.left || k[2], p.right || k[3]);
         self.m.joystick(up && !down, down && !up, left && !right, right && !left, p.fire || k[4], p.fire2 || k[5]);
+        // The second player's controller, in port 1 while it has it.
+        let p = self.input.pads[1];
+        let had = self.port1.pad;
+        self.port1.frame(p.connected, p.up || p.down || p.left || p.right || p.fire || p.fire2);
+        if self.port1.pad {
+            self.m.joystick_port1(p.up && !p.down, p.down && !p.up, p.left && !p.right, p.right && !p.left, p.fire, p.fire2);
+        } else if had {
+            // Unplugged: let go of everything, and back to the mouse.
+            let (left, right) = self.input.mouse_buttons;
+            self.m.joystick_port1(false, false, false, false, left, right);
+        }
     }
 
     /// The machine's state, to store in a snapshot slot.
@@ -312,7 +351,7 @@ mod tests {
         let mut s = Session::start(&kick, &machine::kicklib::collect(&kick, &[]), &whdloads, &game, false).unwrap();
         let mut audio = Vec::new();
         for _ in 0..1500 {
-            s.frame(&mut audio);
+            s.frame(&mut audio, 1);
         }
         let fb = s.framebuffer();
         let distinct: std::collections::HashSet<u32> = fb.iter().copied().collect();

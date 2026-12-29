@@ -819,6 +819,12 @@ impl Machine {
         self.bus.custom.pot_buttons(p1, fire2);
     }
 
+    /// Digital joystick in port 1, in place of the mouse, with its fire buttons.
+    pub fn joystick_port1(&mut self, up: bool, down: bool, left: bool, right: bool, fire: bool, fire2: bool) {
+        self.bus.custom.joystick_port1(up, down, left, right);
+        self.mouse_buttons(fire, fire2);
+    }
+
     fn set_fire(&mut self, bit: u8, pressed: bool) {
         let a = &mut self.bus.cia_a.port_a_in;
         if pressed {

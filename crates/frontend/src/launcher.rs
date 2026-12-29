@@ -2,6 +2,8 @@
 //! `ROWS_PER_COL` games per column, `FULL_COLS` columns fully in view, the rest reached
 //! by scrolling the shelf sideways), selection, scrolling and the search. While a search
 //! is typed, the games that match are one shelf with no letter heading, in one column.
+//! Favourites, if there are any, have a shelf of their own above the letters (not in a
+//! search), and stay on their letters' shelves too.
 
 use machine::whdload::Game;
 
@@ -9,6 +11,8 @@ use machine::whdload::Game;
 pub const ROWS_PER_COL: usize = 10;
 /// Columns of a shelf fully in view; a fifth shows in part and the shelf scrolls.
 pub const FULL_COLS: usize = 4;
+/// The favourites' shelf, in place of a letter.
+pub const FAVOURITES: char = '\u{2605}';
 /// Longest title shown; longer ones end in "...".
 pub const MAX_TITLE: usize = 40;
 
@@ -55,7 +59,9 @@ pub struct Launcher {
     pub all: Vec<Game>,
     /// The search typed (empty: every game, on letter shelves).
     pub query: String,
-    /// The games listed: every game, or those that match the search.
+    /// The favourites, by `favourite_key` (also those not found just now).
+    pub favourites: Vec<String>,
+    /// The games listed: the favourites and then every game, or those that match the search.
     pub games: Vec<Game>,
     pub groups: Vec<Shelf>,
     pub rows: Vec<Row>,
@@ -97,6 +103,13 @@ pub fn shelf_of(title: &str) -> char {
     }
 }
 
+/// What a favourite is remembered by: its folder's name, so it's still one when the games
+/// are moved. (A floppy game's is marked, apart from a WHDLoad game's of the same name.)
+pub fn favourite_key(g: &Game) -> String {
+    let name = g.dir.file_name().map(|n| n.to_string_lossy().trim().to_string()).unwrap_or_default();
+    if g.floppies.is_empty() { name } else { name + "/floppy" }
+}
+
 /// Letters and digits only, in lower case: "Alien Breed 3D" and "AlienBreed3D" alike.
 fn squash(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
@@ -123,9 +136,14 @@ pub fn short_title(title: &str) -> String {
 }
 
 impl Launcher {
-    pub fn new(mut games: Vec<Game>) -> Launcher {
+    #[cfg(test)]
+    fn new(games: Vec<Game>) -> Launcher {
+        Launcher::with_favourites(games, &[])
+    }
+
+    pub fn with_favourites(mut games: Vec<Game>, favourites: &[String]) -> Launcher {
         games.sort_by_key(|g| (shelf_of(g.title()) != '#', g.title().to_lowercase()));
-        let mut l = Launcher { all: games, ..Default::default() };
+        let mut l = Launcher { all: games, favourites: favourites.to_vec(), ..Default::default() };
         l.list();
         l
     }
@@ -147,7 +165,14 @@ impl Launcher {
                 self.groups.push(Shelf { letter: ' ', start: 0, len: n, per_col: n, offset: 0 });
             }
         } else {
-            for (i, g) in self.games.iter().enumerate() {
+            let mut listed: Vec<Game> = self.games.iter().filter(|g| self.is_favourite(g)).cloned().collect();
+            let n = listed.len();
+            if n > 0 {
+                self.groups.push(Shelf { letter: FAVOURITES, start: 0, len: n, per_col: ROWS_PER_COL, offset: 0 });
+            }
+            listed.append(&mut self.games);
+            self.games = listed;
+            for (i, g) in self.games.iter().enumerate().skip(n) {
                 let c = shelf_of(g.title());
                 match self.groups.last_mut() {
                     Some(s) if s.letter == c => s.len += 1,
@@ -156,6 +181,43 @@ impl Launcher {
             }
         }
         self.rebuild_rows();
+    }
+
+    pub fn is_favourite(&self, g: &Game) -> bool {
+        let key = favourite_key(g);
+        self.favourites.contains(&key)
+    }
+
+    /// Make listed game `i` a favourite, or no longer one. The game selected stays so, and
+    /// a list scrolled down stays where it is as the favourites above it come and go.
+    pub fn toggle_favourite(&mut self, i: usize, rows: usize) {
+        let Some(key) = self.games.get(i).map(favourite_key) else { return };
+        match self.favourites.iter().position(|f| *f == key) {
+            Some(k) => {
+                self.favourites.remove(k);
+            }
+            None => self.favourites.push(key),
+        }
+        let on_top = |l: &Launcher, i: usize| l.groups.first().is_some_and(|s| s.letter == FAVOURITES && i < s.len);
+        // The rows the favourites take, above the first letter.
+        let above = |l: &Launcher| l.rows.iter().position(|r| matches!(r, Row::Shelf(c) if *c != FAVOURITES)).unwrap_or(0);
+        let (was_on_top, rows_before) = (on_top(self, self.selected), above(self));
+        let selected = self.current().map(|g| g.dir.clone());
+        let offsets: Vec<(char, usize)> = self.groups.iter().map(|s| (s.letter, s.offset)).collect();
+        self.list();
+        for s in &mut self.groups {
+            let was = offsets.iter().find(|o| o.0 == s.letter).map_or(0, |o| o.1);
+            s.offset = was.min(s.max_offset());
+        }
+        if let Some(d) = selected {
+            let first = self.games.iter().position(|g| g.dir == d).unwrap_or(0);
+            let last = self.games.iter().rposition(|g| g.dir == d).unwrap_or(0);
+            self.selected = if was_on_top { first } else { last };
+        }
+        if self.first > 0 && self.first >= rows_before {
+            self.first = self.first - rows_before + above(self);
+        }
+        self.scroll(0, rows);
     }
 
     /// Change the search: the list shows the games that match it as it's typed. The
@@ -168,7 +230,7 @@ impl Launcher {
         let keep = self.current().map(|g| g.dir.clone());
         self.query = query.to_string();
         self.list();
-        self.selected = keep.and_then(|d| self.games.iter().position(|g| g.dir == d)).unwrap_or(0);
+        self.selected = keep.and_then(|d| self.games.iter().rposition(|g| g.dir == d)).unwrap_or(0);
         self.first = 0;
         self.scroll_into_view(rows);
     }
@@ -579,6 +641,51 @@ mod tests {
         assert_eq!(l.games.len(), 5);
         assert_eq!(l.shelves(), vec!['A', 'S', 'Z']);
         assert_eq!(l.current().unwrap().title(), "Alien Breed 3D");
+    }
+
+    #[test]
+    fn favourites_have_a_shelf_above_the_letters() {
+        let mut l = launcher(); // 1943, 4D Sports, Alien Breed, Banshee, Bill's..., Lotus, Zool
+        let title = |l: &Launcher| l.current().unwrap().title().to_string();
+        l.selected = 5; // Lotus
+        // Zool, then Banshee: in order of name, and still on their letters' shelves.
+        l.toggle_favourite(6, 20);
+        assert_eq!(l.shelves(), vec![FAVOURITES, '#', 'A', 'B', 'L', 'Z']);
+        assert_eq!(title(&l), "Lotus", "the selected game stays selected");
+        l.toggle_favourite(4, 20);
+        assert_eq!(l.favourites, ["Zool", "Banshee"]);
+        assert_eq!((l.games[0].title(), l.games[1].title(), l.games.len(), l.all.len()), ("Banshee", "Zool", 9, 7));
+        assert_eq!((l.hit(0, 0), l.hit(1, 0)), (Hit::Shelf(FAVOURITES), Hit::Game(0)));
+        // A search lists each game once, found by its letter when it's cleared.
+        l.set_query("zool", 20);
+        assert_eq!(l.games.len(), 1);
+        l.set_query("", 20);
+        assert_eq!(l.selected, 8);
+        // Taken out from its own shelf there: it's still selected, under its letter.
+        l.selected = 1;
+        l.toggle_favourite(1, 20);
+        assert_eq!((title(&l), l.selected, l.games.len()), ("Zool".to_string(), 7, 8));
+        l.toggle_favourite(0, 20);
+        assert_eq!(l.shelves(), vec!['#', 'A', 'B', 'L', 'Z'], "no shelf without favourites");
+        // One that isn't there just now is remembered.
+        let l = Launcher::with_favourites(vec![game("Zool")], &["Gone".to_string()]);
+        assert_eq!((l.shelves(), l.favourites.len()), (vec!['Z'], 1));
+    }
+
+    #[test]
+    fn a_scrolled_list_stays_put_as_favourites_change() {
+        let mut games = many('A', 9);
+        games.extend(many('B', 9));
+        let mut l = Launcher::new(games); // [A] and 9 rows, [B] and 9 rows
+        l.scroll(10, 6);
+        assert_eq!(l.rows[l.first], Row::Shelf('B'));
+        let Hit::Game(i) = l.hit(3, 0) else { panic!() };
+        l.toggle_favourite(i, 6);
+        assert_eq!(l.rows[l.first], Row::Shelf('B'));
+        let Hit::Game(i) = l.hit(3, 0) else { panic!() };
+        assert_eq!(l.games[i].title(), "B02");
+        l.toggle_favourite(i, 6);
+        assert_eq!((l.rows[l.first], l.first), (Row::Shelf('B'), 10));
     }
 
     #[test]

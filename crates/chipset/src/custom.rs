@@ -265,6 +265,17 @@ impl Custom {
 
     /// Digital joystick in port 2.
     pub fn joystick(&mut self, up: bool, down: bool, left: bool, right: bool) {
+        self.joy1dat = Self::directions(up, down, left, right);
+    }
+
+    /// Digital joystick in port 1, in place of the mouse (whose counters show the stick).
+    pub fn joystick_port1(&mut self, up: bool, down: bool, left: bool, right: bool) {
+        self.joy0dat = Self::directions(up, down, left, right);
+        self.joy0_seen = self.joy0dat;
+    }
+
+    /// What a joystick held so makes a port's counters read.
+    fn directions(up: bool, down: bool, left: bool, right: bool) -> u16 {
         let mut v = 0u16;
         if right {
             v |= 0x0002;
@@ -278,7 +289,7 @@ impl Custom {
         if up ^ left {
             v |= 0x0100;
         }
-        self.joy1dat = v;
+        v
     }
 
     /// Right mouse button (port 1, pin 9: DATLY) and port 2's second button (DATRY).
@@ -445,5 +456,20 @@ mod field_tests {
         let clock = 1005 * CPU_PER_LINE + 7 * CPU_PER_CCK;
         assert_eq!(c.beam(clock), (5, 7));
         assert_eq!(c.read(reg::VHPOSR, clock), Some(5 << 8 | 7));
+    }
+
+    #[test]
+    fn a_joystick_works_in_either_port() {
+        let mut c = Custom::default();
+        c.mouse_move(37, -5);
+        // Port 1: up and right, in place of the mouse's counters; port 2 stays as it is.
+        c.joystick(false, true, false, false);
+        c.joystick_port1(true, false, false, true);
+        assert_eq!((c.joy0dat, c.joy1dat), (0x0103, 0x0001));
+        c.joystick_port1(false, false, false, false);
+        assert_eq!(c.joy0dat, 0, "let go: nothing held");
+        // The mouse again, counting on from there.
+        c.mouse_move(3, 2);
+        assert_eq!(c.joy0dat, 0x0203);
     }
 }

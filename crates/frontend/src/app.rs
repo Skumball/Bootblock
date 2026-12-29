@@ -7,7 +7,7 @@
 use crate::config::{self, Config, Speed};
 use crate::controls;
 use crate::docs::{self, Doc};
-use crate::launcher::{Hit, Launcher, Nav, Row};
+use crate::launcher::{FAVOURITES, Hit, Launcher, Nav, Row};
 use crate::scale::{self, AutoView, Scaler};
 use crate::session::{self, KeyAction, Session};
 use crate::snapshots::{self, SlotInfo, SLOTS};
@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
 
 const TITLE: &str = "Bootblock";
 /// PAL frame rate (313 lines of 227 colour clocks).
@@ -355,10 +356,15 @@ impl Drop for Audio {
 
 // ------------------------------------------------------------------ controller
 
+/// A controller's buttons and left stick (x, y).
+type RawPad = (u16, i16, i16);
+
 struct XInput {
     get_state: Option<XInputGetStateFn>,
-    pad: Option<u32>,
-    rescan_in: u32,
+    /// The controllers plugged in, a bit each. Looking for one that isn't there is slow, so
+    /// a thread of its own does it, once a second.
+    plugged: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    players: crate::pacing::Players,
 }
 
 impl XInput {
@@ -376,33 +382,36 @@ impl XInput {
                 }
             }
         }
-        XInput { get_state, pad: None, rescan_in: 0 }
+        let plugged = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        if let Some(get) = get_state {
+            let look = move || {
+                let there = |i: &u32| unsafe { get(*i, &mut XINPUT_STATE::default()) } == 0;
+                (0..4u32).filter(there).fold(0u8, |m, i| m | 1 << i)
+            };
+            plugged.store(look(), Ordering::Relaxed);
+            let found = plugged.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                found.store(look(), Ordering::Relaxed);
+            });
+        }
+        XInput { get_state, plugged, players: Default::default() }
     }
 
-    /// The controller's buttons and left stick (x, y), if one is connected.
-    fn poll(&mut self) -> Option<(u16, i16, i16)> {
-        let get = self.get_state?;
-        let mut st = XINPUT_STATE::default();
-        let raw = |st: &XINPUT_STATE| (st.Gamepad.wButtons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY);
-        if let Some(i) = self.pad {
-            if unsafe { get(i, &mut st) } == 0 {
-                return Some(raw(&st));
+    /// Player 1's and player 2's controllers, if they're plugged in.
+    fn poll(&mut self) -> [Option<RawPad>; 2] {
+        let Some(get) = self.get_state else { return [None; 2] };
+        self.players.update(self.plugged.load(Ordering::Relaxed));
+        self.players.pads.map(|p| {
+            let i = p?;
+            let mut st = XINPUT_STATE::default();
+            if unsafe { get(i, &mut st) } != 0 {
+                // Just unplugged.
+                self.plugged.fetch_and(!(1 << i), Ordering::Relaxed);
+                return None;
             }
-            self.pad = None;
-        }
-        // Looking for a controller that isn't there is slow, so only do it every ~2 s.
-        if self.rescan_in > 0 {
-            self.rescan_in -= 1;
-            return None;
-        }
-        self.rescan_in = 100;
-        for i in 0..4 {
-            if unsafe { get(i, &mut st) } == 0 {
-                self.pad = Some(i);
-                return Some(raw(&st));
-            }
-        }
-        None
+            Some((st.Gamepad.wButtons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY))
+        })
     }
 }
 
@@ -455,8 +464,14 @@ struct App {
     speed_buttons: [RECT; 3],
     /// The Load button under them: starts the selected game, as a double click does.
     load_button: RECT,
-    /// In a game with the mouse let go: the speed buttons, bottom left.
+    /// In a game with the mouse let go: the speed buttons, top left.
     game_speed_buttons: [RECT; 3],
+    /// In a game with the mouse let go, beside them: Pause and Fast-forward.
+    play_buttons: [RECT; 2],
+    /// How the game plays: normally, paused or fast.
+    play: Play,
+    /// The sound fast-forward left out, to fade the next in from.
+    fast_tail: Vec<i16>,
     /// The Controls menu, while it's open.
     controls_menu: Option<ControlsMenu>,
     /// A snapshot slot whose cross was clicked: its "Delete?" button shows until the next
@@ -532,13 +547,29 @@ struct BackBuffer {
     h: i32,
 }
 
+/// How the game plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Play {
+    Normal,
+    Paused,
+    /// Fast-forward (`pacing::FAST` times).
+    Fast,
+}
+
+/// The Controls menu's first heading, and the players its drop-down offers.
+const JOYSTICK_HEADING: &str = "Joystick controls";
+const PLAYERS: [&str; 2] = ["Player 1", "Player 2"];
+
 /// The Controls menu: the action whose key (true) or controller button (false) is being
 /// chosen, if any, and the controller's buttons last seen (to catch a new press).
 struct ControlsMenu {
     waiting: Option<Wait>,
-    /// The controller's buttons last seen (all set until the first report, so buttons
+    /// Each controller's buttons last seen (all set until the first report, so buttons
     /// already held when the menu opened don't count as pressed).
-    buttons_before: u16,
+    buttons_before: [u16; 2],
+    /// Whose controller is shown (0 or 1), and whether there are two to choose from.
+    player: usize,
+    two: bool,
     /// PC keys held now, lighting what they work while nothing is being set.
     held_keys: Vec<u16>,
     /// The profile's new name being typed.
@@ -546,9 +577,9 @@ struct ControlsMenu {
 }
 
 impl ControlsMenu {
-    /// Controller buttons held now (none known yet: none).
-    fn buttons_held(&self) -> u16 {
-        if self.buttons_before == 0xFFFF { 0 } else { self.buttons_before }
+    /// Player `player`'s controller buttons held now (none known yet: none).
+    fn buttons_held(&self, player: usize) -> u16 {
+        if self.buttons_before[player] == 0xFFFF { 0 } else { self.buttons_before[player] }
     }
 
     /// Is `i` being pressed (and nothing being set)?
@@ -556,7 +587,8 @@ impl ControlsMenu {
         self.waiting.is_none()
             && match i {
                 controls::Input::Key(k) => k != 0 && self.held_keys.contains(&k),
-                controls::Input::Button(b) => b != 0 && self.buttons_held() & b != 0,
+                controls::Input::Button(b) => b != 0 && self.buttons_held(0) & b != 0,
+                controls::Input::Button2(b) => b != 0 && self.buttons_held(1) & b != 0,
             }
     }
 }
@@ -573,6 +605,8 @@ enum Wait {
 /// Where the Controls menu's parts are.
 struct MenuLayout {
     panel: RECT,
+    /// Whose controller is shown: the drop-down after the heading.
+    player: RECT,
     /// The joystick actions' keyboard and controller boxes.
     cells: [[RECT; 2]; 6],
     defaults: RECT,
@@ -758,6 +792,84 @@ fn refresh_icon(size: i32, fg: u32, bg: u32) -> Vec<u32> {
                 }
             }
             out.push(mix(hits as f64 / (N * N) as f64));
+        }
+    }
+    out
+}
+
+/// The picture on the Pause and Fast-forward buttons, `size` pixels square (0x00RRGGBB, top
+/// row first), in `ink` on `bg`: two bars, two arrowheads, or one to play on. Drawn
+/// smoothly, as the refresh icon.
+fn play_icon(size: i32, picture: Play, ink: u32, bg: u32) -> Vec<u32> {
+    // An arrowhead from `x0` to `x1`, `h` high either side of the middle.
+    let arrow = |x: f64, y: f64, x0: f64, x1: f64, h: f64| x >= x0 && y.abs() <= h * (x1 - x) / (x1 - x0);
+    let inside = |x: f64, y: f64| match picture {
+        Play::Paused => (0.10..=0.32).contains(&x.abs()) && y.abs() <= 0.44,
+        Play::Normal => arrow(x, y, -0.34, 0.48, 0.48),
+        Play::Fast => arrow(x, y, -0.56, 0.02, 0.42) || arrow(x, y, 0.02, 0.60, 0.42),
+    };
+    const N: i32 = 4;
+    let half = size as f64 / 2.0;
+    let mut out = Vec::with_capacity((size * size) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let at = |p: i32, k: i32| (p as f64 + (k as f64 + 0.5) / N as f64 - half) / half;
+            let hits = (0..N * N).filter(|k| inside(at(px, k % N), at(py, k / N))).count() as u32;
+            let n = (N * N) as u32;
+            let mix = |sh: u32| (((ink >> sh) & 0xFF) * hits + ((bg >> sh) & 0xFF) * (n - hits)) / n << sh;
+            out.push(mix(16) | mix(8) | mix(0));
+        }
+    }
+    out
+}
+
+/// A drop-down's arrow: rows narrowing to a point, `size` wide from `x`, about `mid`.
+unsafe fn draw_down_arrow(dc: HDC, x: i32, mid: i32, size: i32, ink: u32) {
+    let brush = CreateSolidBrush(ink);
+    let h = size / 2 + 1;
+    for k in 0..h {
+        let inset = size * k / (2 * h);
+        FillRect(dc, &RECT { left: x + inset, top: mid - h / 2 + k, right: x + size - inset, bottom: mid - h / 2 + k + 1 }, brush);
+    }
+    DeleteObject(brush);
+}
+
+/// A five-pointed star, `size` pixels square (0x00RRGGBB, top row first), in `fill` with an
+/// outline in `edge`, on `bg`. Drawn smoothly, as the refresh icon.
+fn star_icon(size: i32, fill: u32, edge: u32, bg: u32) -> Vec<u32> {
+    let radius = size as f64 / 2.0;
+    // (Its points reach less far down than up: a little low, it looks centred.)
+    let (cx, cy) = (radius, radius * 1.06);
+    // How far out (x, y) is, 1 being on the outline of the star: measured in the half of a
+    // point it's in, whose edge runs from the tip to the notch between two points.
+    let half = std::f64::consts::PI / 5.0;
+    let (nx, ny) = (0.42 * half.cos(), 0.42 * half.sin());
+    let out_at = |x: f64, y: f64| {
+        let (dx, dy) = ((x - cx) / radius, (y - cy) / radius);
+        let around = dx.atan2(-dy).rem_euclid(2.0 * half);
+        let a = around.min(2.0 * half - around);
+        let d = (dx * dx + dy * dy).sqrt();
+        (d * a.cos() * ny + d * a.sin() * (1.0 - nx)) / ny
+    };
+    const N: i32 = 4;
+    let mut out = Vec::with_capacity((size * size) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let mut sum = [0u32; 3];
+            for k in 0..N * N {
+                let x = px as f64 + ((k % N) as f64 + 0.5) / N as f64;
+                let y = py as f64 + ((k / N) as f64 + 0.5) / N as f64;
+                let c = match out_at(x, y) {
+                    d if d <= 0.7 => fill,
+                    d if d <= 1.0 => edge,
+                    _ => bg,
+                };
+                for (s, sh) in sum.iter_mut().zip([16, 8, 0]) {
+                    *s += (c >> sh) & 0xFF;
+                }
+            }
+            let n = (N * N) as u32;
+            out.push(sum[0] / n << 16 | sum[1] / n << 8 | sum[2] / n);
         }
     }
     out
@@ -1168,8 +1280,14 @@ unsafe fn fill_circle(dc: HDC, cx: i32, cy: i32, r: i32, brush: HBRUSH) {
 enum SpeedRow {
     /// Its left and top, and where it must end by.
     Header { left: i32, top: i32, right: i32 },
-    /// Its panel's left and bottom.
-    Game { left: i32, bottom: i32 },
+    /// Its panel's left and top.
+    Game { left: i32, top: i32 },
+}
+
+/// How far what shows over a game stands from the window's sides and from its top: the speed
+/// buttons, top left, and the other buttons, top right.
+fn game_corner(row_h: i32) -> (i32, i32) {
+    (row_h * 2 / 3, row_h / 2)
 }
 
 /// The speed row: one button for each speed, joined in a strip, the chosen one filled in and
@@ -1191,7 +1309,7 @@ unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, li
         let v: Vec<u16> = s.encode_utf16().collect();
         TextOutW(dc, x, mid - font_h / 2, v.as_ptr(), v.len() as i32);
     };
-    let line = (row_h / 20).max(1);
+    let line = speed_line(row_h);
     let strip = match place {
         SpeedRow::Header { left, top, right } => {
             SetTextColor(dc, rgb(0xC0, 0xC8, 0xE0));
@@ -1201,12 +1319,14 @@ unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, li
             let w = (row_h * 9 + line).min(right - l);
             RECT { left: l, top, right: l + w, bottom: top + row_h }
         }
-        SpeedRow::Game { left, bottom } => {
+        SpeedRow::Game { left, top } => {
             let pad = row_h / 5;
             let l = left + pad;
-            let strip = RECT { left: l, top: bottom - pad - row_h * 7 / 8, right: l + row_h * 6 + line, bottom: bottom - pad };
+            // (As high as the buttons at the other side of the window.)
+            let bottom = top + row_h * 6 / 5;
+            let strip = RECT { left: l, top: top + pad, right: l + row_h * 6 + line, bottom: bottom - pad };
             let panel = CreateSolidBrush(FOOTER_BG);
-            FillRect(dc, &RECT { left, top: strip.top - pad, right: strip.right + pad, bottom }, panel);
+            FillRect(dc, &RECT { left, top, right: strip.right + pad, bottom }, panel);
             DeleteObject(panel);
             strip
         }
@@ -1233,6 +1353,11 @@ unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, li
     SelectObject(dc, old_font);
     DeleteObject(font);
     buttons
+}
+
+/// How thick the speed buttons' lines are.
+fn speed_line(row_h: i32) -> i32 {
+    (row_h / 20).max(1)
 }
 
 /// The speeds to choose from, slowest first.
@@ -1516,13 +1641,13 @@ fn setup(exe_dir: &Path) -> (Option<config::Roms>, Config) {
 impl App {
     /// List geometry: (row height, y of the first list line, visible lines).
     /// The about (?), window and close (×) buttons at the top right: [help, window, close]
-    /// (the Controls button between help and window).
+    /// (the Controls button between help and window). In line with the list's edge; in a
+    /// game, in the corner of the window.
     fn top_buttons(&self) -> [RECT; 3] {
         let (w, _) = client_size(self.hwnd);
         let row_h = self.layout().0;
-        let margin = w / 12;
         let bsz = row_h * 6 / 5;
-        let by0 = row_h;
+        let (margin, by0) = if self.session.is_some() { game_corner(row_h) } else { (w / 12, row_h) };
         let gap = row_h / 3;
         let close = RECT { left: w - margin - bsz, top: by0, right: w - margin, bottom: by0 + bsz };
         let window = RECT { left: close.left - bsz - gap, top: by0, right: close.left - gap, bottom: by0 + bsz };
@@ -1710,16 +1835,30 @@ impl App {
         self.session.is_some() && self.mouse_released
     }
 
-    /// In a game, bottom left: the speed buttons (the same setting as the list's).
-    unsafe fn draw_game_speed(&mut self, dc: HDC, h: i32) {
+    /// In a game, top left: the speed buttons (the same setting as the list's).
+    unsafe fn draw_game_speed(&mut self, dc: HDC) {
         let row_h = self.layout().0;
         let chosen = self.cfg.speed;
         let lit = match self.hover {
             Hover::Speed(s) if self.mouse_released => Some(s),
             _ => None,
         };
-        let place = SpeedRow::Game { left: row_h * 2 / 3, bottom: h - row_h / 2 };
+        let place = SpeedRow::Game { left: game_corner(row_h).0, top: game_corner(row_h).1 };
         self.game_speed_buttons = draw_speed_row(dc, place, row_h, chosen, lit);
+        // Pause and Fast-forward to their right, as big and as far apart as the buttons at
+        // the other side of the window. The one in use shows Play, which it goes back to.
+        let (_, top) = game_corner(row_h);
+        let size = row_h * 6 / 5;
+        let mut left = self.game_speed_buttons[2].right + speed_line(row_h) + row_h / 5;
+        for (i, mode) in [Play::Paused, Play::Fast].into_iter().enumerate() {
+            left += row_h / 3;
+            let on = self.play == mode;
+            let bg = if on || self.hover == Hover::Play(i) { 0x30_60B0 } else { 0x28_3C68 };
+            let picture = if on { Play::Normal } else { mode };
+            blit_pixels(dc, left, top, size, &play_icon(size, picture, 0xFF_FFFF, bg));
+            self.play_buttons[i] = RECT { left, top, right: left + size, bottom: top + size };
+            left += size;
+        }
     }
 
     fn layout(&self) -> (i32, i32, usize) {
@@ -1792,7 +1931,7 @@ impl App {
 
     /// The list moved under a still mouse: light what's under it now.
     fn rehover_list(&mut self) {
-        if !self.paths_open && matches!(self.hover, Hover::None | Hover::Game(_) | Hover::HScroll(_)) {
+        if !self.paths_open && matches!(self.hover, Hover::None | Hover::Game(_) | Hover::Star(_) | Hover::HScroll(_)) {
             self.hover = self.list_hover(self.mouse_pos.0, self.mouse_pos.1);
         }
     }
@@ -1811,10 +1950,26 @@ impl App {
             return Hover::None;
         }
         match self.launcher.hit(line, ((x - gl) / cw) as usize) {
+            Hit::Game(i) if self.over_star(x) => Hover::Star(i),
             Hit::Game(i) => Hover::Game(i),
             Hit::HBar(s) => Hover::HScroll(s),
             _ => Hover::None,
         }
+    }
+
+    /// Where a game's star goes in the column starting at `x0`: from, to (at the right end
+    /// of its row; the column cut off at the list's edge has no room for them).
+    fn star_place(&self, x0: i32) -> Option<(i32, i32)> {
+        let row_h = self.layout().0;
+        let (_, gr, cw) = self.grid();
+        let right = x0 + cw - row_h / 4;
+        (right <= gr).then_some((right - row_h * 6 / 5, right))
+    }
+
+    /// Is `x` where the stars are, in the column it's in?
+    fn over_star(&self, x: i32) -> bool {
+        let (gl, _, cw) = self.grid();
+        x >= gl && self.star_place(gl + (x - gl) / cw * cw).is_some_and(|(l, r)| x >= l && x < r)
     }
 
     /// The list line under `y`, if any.
@@ -1836,7 +1991,7 @@ impl App {
                 if i > 0 && i % 9 == 0 {
                     flags |= MF_MENUBARBREAK;
                 }
-                let label = wide(&format!("&{c}"));
+                let label = wide(&if *c == FAVOURITES { format!("{c} Favourites") } else { format!("&{c}") });
                 AppendMenuW(menu, flags, i + 1, label.as_ptr());
             }
             let mut pt = POINT { x, y };
@@ -1970,9 +2125,32 @@ impl App {
         }
     }
 
+    /// The players in a list below their drop-down in the Controls menu: whose controller it
+    /// shows and sets.
+    fn player_menu(&mut self) {
+        let r = self.controls_menu_layout().player;
+        let now = self.controls_menu.as_ref().map_or(0, |m| m.player);
+        let names = PLAYERS.map(String::from);
+        let picked = self.pick_from_list(r, &names, now);
+        if let (Some(m), Some(i)) = (self.controls_menu.as_mut(), picked) {
+            m.player = i;
+        }
+    }
+
     /// The profiles in a list below the Controls button at `button`, the one in use ticked:
     /// the one picked is used from now on, in the running game too.
     fn profile_menu(&mut self, button: RECT) {
+        let names: Vec<String> = self.cfg.profiles.iter().map(|p| p.0.clone()).collect();
+        if let Some(i) = self.pick_from_list(button, &names, self.cfg.profile) {
+            if i != self.cfg.profile {
+                self.cfg.switch_profile(i);
+                self.controls_changed();
+            }
+        }
+    }
+
+    /// Pick one of `names` from a list below `button`, number `now` ticked.
+    fn pick_from_list(&mut self, button: RECT, names: &[String], now_in_use: usize) -> Option<usize> {
         if self.controls_menu.is_some() {
             // Open as well: a name being typed is kept, and no key is waited for.
             self.finish_rename(true);
@@ -1989,8 +2167,8 @@ impl App {
         HOOK_HELD.with(|h| *h.borrow_mut() = [false; 512]);
         let id = unsafe {
             let menu = CreatePopupMenu();
-            for (i, (name, _)) in self.cfg.profiles.iter().enumerate() {
-                let flags = if i == self.cfg.profile { MF_STRING | MF_CHECKED } else { MF_STRING };
+            for (i, name) in names.iter().enumerate() {
+                let flags = if i == now_in_use { MF_STRING | MF_CHECKED } else { MF_STRING };
                 // (A single & would underline the next letter.)
                 let label = wide(&name.replace('&', "&&"));
                 AppendMenuW(menu, flags, i + 1, label.as_ptr());
@@ -2004,19 +2182,16 @@ impl App {
         // Keys and clicks meant for the list don't reach what's behind it (the rest, such as
         // the window having lost the focus, still counts).
         EVENTS.with(|q| q.borrow_mut().retain(|e| !matches!(e, Event::Key { .. } | Event::Char(_) | Event::Mouse { .. } | Event::Click { .. } | Event::RightClick { .. } | Event::MouseUp)));
-        if id > 0 && id as usize - 1 != self.cfg.profile {
-            self.cfg.switch_profile(id as usize - 1);
-            self.controls_changed();
-        }
         self.clear_borders = true;
         self.redraw = true;
+        (id > 0).then(|| id as usize - 1)
     }
 
     fn toggle_controls_menu(&mut self) {
         if self.controls_menu.take().is_none() {
             self.snap_menu = None;
             self.disk_menu = None;
-            self.controls_menu = Some(ControlsMenu { waiting: None, buttons_before: 0xFFFF, held_keys: Vec::new(), renaming: None });
+            self.controls_menu = Some(ControlsMenu { waiting: None, buttons_before: [0xFFFF; 2], player: 0, two: self.xinput.poll()[1].is_some(), held_keys: Vec::new(), renaming: None });
             // Keys held now would stay held in the game while the menu takes the keyboard.
             if let Some(s) = self.session.as_mut() {
                 s.release_all();
@@ -2083,7 +2258,9 @@ impl App {
             x = r.right + gap / 2 + if i == 2 { gap } else { 0 };
             r
         });
-        MenuLayout { panel, cells, defaults, close, kb_head, keys, info, profile_label, profile }
+        let l = panel.left + pad + Self::bold_width(row_h, JOYSTICK_HEADING) + row_h / 2;
+        let player = RECT { left: l, top: panel.top + pad, right: l + row_h * 5, bottom: panel.top + pad + row_h };
+        MenuLayout { panel, player, cells, defaults, close, kb_head, keys, info, profile_label, profile }
     }
 
     /// How wide `s` is in the menus' bold headings for rows `row_h` high.
@@ -2128,8 +2305,8 @@ impl App {
         let bg = CreateSolidBrush(rgb(0x18, 0x22, 0x40));
         let cell_bg = CreateSolidBrush(rgb(0x28, 0x3C, 0x68));
         let lit = CreateSolidBrush(rgb(0x30, 0x60, 0xB0));
-        let accent = CreateSolidBrush(rgb(0xFF, 0xB0, 0x40));
         let none_bg = CreateSolidBrush(rgb(0x1C, 0x24, 0x3A));
+        let accent = CreateSolidBrush(rgb(0xFF, 0xB0, 0x40));
         // An input being pressed lights what it works.
         let pressed_bg = CreateSolidBrush(rgb(0xFF, 0xE6, 0xB0));
         let white_brush = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
@@ -2154,7 +2331,20 @@ impl App {
         };
         let ty = row_h / 8;
         SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
-        text(panel.left + pad, panel.top + pad, "Joystick controls");
+        text(panel.left + pad, panel.top + pad, JOYSTICK_HEADING);
+        // Whose controller: a drop-down, dimmed until a second one is plugged in.
+        let player = menu.player;
+        {
+            let r = lay.player;
+            FillRect(dc, &r, if menu.two && self.hover == Hover::ControlsCell(8, true) { lit } else { cell_bg });
+            let ink = if menu.two { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0x60, 0x70, 0x90) };
+            SelectObject(dc, font);
+            SetTextColor(dc, ink);
+            let arrow = row_h / 3;
+            centred(&RECT { right: r.right - arrow - row_h / 4, ..r }, PLAYERS[player]);
+            draw_down_arrow(dc, r.right - arrow - row_h * 2 / 5, (r.top + r.bottom) / 2, arrow, ink);
+            SelectObject(dc, bold);
+        }
         SetTextColor(dc, rgb(0x90, 0xA0, 0xC0));
         let head_y = panel.top + pad + row_h;
         centred(&RECT { top: head_y, bottom: head_y + row_h, ..cells[0][0] }, "Keyboard");
@@ -2168,9 +2358,14 @@ impl App {
             for (col, r) in row.iter().enumerate() {
                 let key = col == 0;
                 let waiting = menu.waiting == Some(Wait::Joy(i, key));
-                let input = if key { controls::Input::Key(c.keys[i]) } else { controls::Input::Button(c.buttons[i]) };
-                let pressed = menu.pressing(input);
-                let brush = if waiting {
+                // (The second player has no keys.)
+                let none = key && player == 1;
+                let button = c.buttons_of(player)[i];
+                let input = if key { controls::Input::Key(c.keys[i]) } else { controls::Input::pad(player, button) };
+                let pressed = menu.pressing(input) && !none;
+                let brush = if none {
+                    none_bg
+                } else if waiting {
                     accent
                 } else if pressed {
                     pressed_bg
@@ -2182,28 +2377,23 @@ impl App {
                 FillRect(dc, r, brush);
                 SetTextColor(dc, if waiting || pressed { rgb(0x10, 0x18, 0x30) } else { rgb(0xE0, 0xE8, 0xF8) });
                 let label = match (waiting, key) {
+                    _ if none => String::new(),
                     (true, true) => "Press a key\u{2026}".to_string(),
                     (true, false) => "Press a button\u{2026}".to_string(),
                     (false, true) => Self::key_text(c.keys[i]),
-                    (false, false) => controls::button_name(c.buttons[i]).to_string(),
+                    (false, false) => controls::button_name(button).to_string(),
                 };
                 centred(r, &label);
             }
         }
 
-        // The Amiga keyboard, each key coloured by what types it: blue a PC key, green a
-        // controller button, split corner to corner for two (the second lighter when
-        // they're alike), dark for nothing.
+        // The Amiga keyboard, each key coloured by what types it: blue its own PC key, dark
+        // nothing, and over that, each in its own half, green (top left) a controller
+        // button and light blue (bottom right) another PC key given to it.
         SelectObject(dc, bold);
         SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
         text(panel.left + pad, lay.kb_head, "Amiga keyboard");
         SelectObject(dc, small);
-        let colour = |i: &controls::Input, second: bool| match (i, second) {
-            (controls::Input::Key(_), false) => rgb(0x2C, 0x50, 0x90),
-            (controls::Input::Key(_), true) => rgb(0x48, 0x78, 0xC8),
-            (controls::Input::Button(_), false) => rgb(0x26, 0x70, 0x48),
-            (controls::Input::Button(_), true) => rgb(0x3A, 0x9C, 0x66),
-        };
         for (k, r) in crate::amiga_keys::KEYS.iter().zip(&lay.keys) {
             let waiting = menu.waiting == Some(Wait::Amiga(k.code));
             let inputs = c.inputs(k.code);
@@ -2214,16 +2404,15 @@ impl App {
             } else if pressed {
                 FillRect(dc, r, pressed_bg);
             } else {
-                match inputs.as_slice() {
-                    [] => {
-                        FillRect(dc, r, none_bg);
-                    }
-                    [one] => fill_colour(dc, r, colour(one, false)),
-                    [first, second, ..] => {
-                        let alike = std::mem::discriminant(first) == std::mem::discriminant(second);
-                        fill_split(dc, r, colour(first, false), colour(second, alike));
-                    }
-                };
+                let by = c.typed_by(k.code, player);
+                let base = if by.own_key { rgb(0x2C, 0x50, 0x90) } else { rgb(0x1C, 0x24, 0x3A) };
+                let top_left = if by.button { rgb(0x2F, 0x86, 0x56) } else { base };
+                let bottom_right = if by.new_key { rgb(0x50, 0x88, 0xDC) } else { base };
+                if top_left == bottom_right {
+                    fill_colour(dc, r, base);
+                } else {
+                    fill_split(dc, r, top_left, bottom_right);
+                }
             }
             if self.hover == Hover::AmigaKey(k.code) && !waiting {
                 // Under the mouse: a white edge, the colours still showing.
@@ -2249,6 +2438,7 @@ impl App {
         let describe = |i: &controls::Input| match i {
             controls::Input::Key(k) => format!("{} key", Self::key_text(*k)),
             controls::Input::Button(b) => format!("controller {}", controls::button_name(*b)),
+            controls::Input::Button2(b) => format!("player 2's {}", controls::button_name(*b)),
         };
         let info = match shown {
             Some((a, waiting)) => {
@@ -2272,7 +2462,7 @@ impl App {
             }
             None => {
                 SetTextColor(dc, rgb(0x90, 0xA0, 0xC0));
-                "Click a box or an Amiga key, then press a key or button. Blue: PC key; green: controller; split: two.".to_string()
+                "Click a box or Amiga key, then press a key or button. Green: controller; light blue: new PC key.".to_string()
             }
         };
         text(panel.left + pad, lay.info, &info);
@@ -2320,7 +2510,7 @@ impl App {
             centred(&r, label);
         }
         SelectObject(dc, old_font);
-        for o in [frame, bg, cell_bg, lit, accent, none_bg, pressed_bg, white_brush, font, bold, small] {
+        for o in [frame, bg, cell_bg, lit, none_bg, accent, pressed_bg, white_brush, font, bold, small] {
             DeleteObject(o);
         }
     }
@@ -2330,12 +2520,19 @@ impl App {
         let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
         let lay = self.controls_menu_layout();
         let (cells, defaults, close) = (lay.cells, lay.defaults, lay.close);
+        let (player, two) = self.controls_menu.as_ref().map_or((0, false), |m| (m.player, m.two));
+        if inside(lay.player) {
+            return if two { Hover::ControlsCell(8, true) } else { Hover::None };
+        }
         if let Some(i) = lay.keys.iter().position(|&r| inside(r)) {
             return Hover::AmigaKey(crate::amiga_keys::KEYS[i].code);
         }
         for (i, row) in cells.iter().enumerate() {
             for (col, r) in row.iter().enumerate() {
                 if inside(*r) {
+                    if col == 0 && player == 1 {
+                        return Hover::None; // no keys for the second player
+                    }
                     return Hover::ControlsCell(i, col == 0);
                 }
             }
@@ -2364,13 +2561,15 @@ impl App {
         let inside_panel = x >= panel.left - 4 && x < panel.right + 4 && y >= panel.top - 4 && y < panel.bottom + 4;
         match self.controls_menu_hover(x, y) {
             Hover::ControlsCell(6, _) => {
-                self.cfg.controls = Default::default();
+                let player = self.controls_menu.as_ref().map_or(0, |m| m.player);
+                self.cfg.controls.reset(player);
                 self.controls_changed();
                 if let Some(m) = self.controls_menu.as_mut() {
                     m.waiting = None;
                 }
             }
             Hover::ControlsCell(7, _) | Hover::Controls => self.toggle_controls_menu(),
+            Hover::ControlsCell(8, _) => self.player_menu(),
             // The profile switcher: previous, name (to rename), next, new, delete.
             Hover::ControlsCell(n @ 9..=13, _) => {
                 let (p, len) = (self.cfg.profile, self.cfg.profiles.len());
@@ -2463,23 +2662,35 @@ impl App {
         self.redraw = true;
     }
 
-    /// The controller's buttons now, with the Controls menu open: a new press is the
+    /// The controllers now, with the Controls menu open: a new press on the one shown is the
     /// button being waited for.
-    fn controls_pad(&mut self, buttons: u16) {
+    fn controls_pad(&mut self, pads: [Option<RawPad>; 2]) {
         let Some(m) = self.controls_menu.as_mut() else { return };
-        let before = std::mem::replace(&mut m.buttons_before, buttons);
-        if before != buttons {
+        // A second one plugged in or out: the drop-down lights up, or it's back to player 1.
+        let two = pads[1].is_some();
+        if m.two != two {
+            m.two = two;
+            if !two && m.player == 1 {
+                m.player = 0;
+                m.waiting = None;
+            }
+            self.redraw = true;
+        }
+        let now = pads.map(|p| p.map_or(0, |p| p.0));
+        let before = std::mem::replace(&mut m.buttons_before, now);
+        let player = m.player;
+        if before != now {
             self.redraw = true; // held buttons light what they work
         }
-        let Some(b) = controls::new_button(before, buttons) else { return };
+        let Some(b) = controls::new_button(before[player], now[player]) else { return };
         match m.waiting {
             Some(Wait::Joy(i, false)) => {
                 m.waiting = None;
-                self.cfg.controls.set_button(i, b);
+                self.cfg.controls.set_button(player, i, b);
             }
             Some(Wait::Amiga(a)) => {
                 m.waiting = None;
-                self.cfg.controls.bind(a, controls::Input::Button(b));
+                self.cfg.controls.bind(a, controls::Input::pad(player, b));
             }
             _ => return,
         }
@@ -2508,6 +2719,27 @@ impl App {
             s.set_speed(speed);
         }
         self.cfg.save(&self.exe_dir).ok();
+        self.redraw = true;
+    }
+
+    /// Pause, fast-forward or play on.
+    fn set_play(&mut self, play: Play) {
+        let was = std::mem::replace(&mut self.play, play);
+        if was == play {
+            return;
+        }
+        if let Some(s) = self.session.as_mut() {
+            s.paused = play == Play::Paused;
+        }
+        if play == Play::Paused {
+            if let Some(a) = self.audio.as_mut() {
+                a.stop();
+            }
+            self.warp = false; // (or the still picture would be drawn flat out)
+        }
+        self.fast_tail.clear();
+        self.next_frame = now(self.qpc_freq);
+        self.clear_borders = true;
         self.redraw = true;
     }
 
@@ -2548,6 +2780,9 @@ impl App {
                 s.set_speed(self.cfg.speed);
                 s.controls = self.cfg.controls.clone();
                 self.session = Some(s);
+                self.play = Play::Normal;
+                self.fast_tail.clear();
+                self.xinput.players.settle();
                 // Start-up shows nothing: warp from the first frame.
                 self.warp = true;
                 self.quiet_frames = crate::pacing::QUIET_TO_WARP;
@@ -2606,10 +2841,12 @@ impl App {
         let Some(s) = self.session.as_mut() else { return };
         let dir = snapshots::game_dir(&self.exe_dir, &s.game);
         let path = snapshots::slot_path(&dir, i);
+        let mut resume = false;
         let result = snapshots::read_state(&path).map_err(|e| e.to_string()).and_then(|data| s.restore(&data, &dir.join(snapshots::KEPT)));
         let msg = match result {
             Ok(()) => {
                 self.cut_view = true;
+                resume = true;
                 if let Some(a) = self.audio.as_mut() {
                     a.stop(); // drop sound queued from before
                 }
@@ -2617,6 +2854,9 @@ impl App {
             }
             Err(e) => format!("Could not load slot {}: {e}", i + 1),
         };
+        if resume {
+            self.set_play(Play::Normal);
+        }
         self.show_toast(msg);
     }
 
@@ -2935,6 +3175,8 @@ impl App {
                             Hover::Slot(i)
                         } else if let Some(s) = speed_at(&self.game_speed_buttons, x, y).filter(|_| self.snap_menu.is_none()) {
                             Hover::Speed(s)
+                        } else if let Some(i) = self.play_buttons.iter().position(|&r| inside(r)).filter(|_| self.snap_menu.is_none()) {
+                            Hover::Play(i)
                         } else if self.snap_menu.is_none() && self.over_volume(x, y) {
                             Hover::Volume
                         } else {
@@ -3082,6 +3324,12 @@ impl App {
                     if self.snap_menu.is_none() {
                         if let Some(s) = speed_at(&self.game_speed_buttons, x, y) {
                             self.choose_speed(s);
+                            return true;
+                        }
+                        if let Some(i) = self.play_buttons.iter().position(|&r| inside(r)) {
+                            // Each button's own mode, or back to normal from it.
+                            let mode = [Play::Paused, Play::Fast][i];
+                            self.set_play(if self.play == mode { Play::Normal } else { mode });
                             return true;
                         }
                     }
@@ -3292,6 +3540,17 @@ impl App {
                         let (gl, gr, cw) = self.grid();
                         let vcol = if x >= gl && x < gr { ((x - gl) / cw) as usize } else { usize::MAX };
                         match self.launcher.hit(line, vcol) {
+                            // Its star: a favourite, or no longer one. (Not twice for a double
+                            // click, whose second half may land on another game.)
+                            Hit::Game(i) if self.over_star(x) => {
+                                if !double {
+                                    self.launcher.toggle_favourite(i, rows);
+                                    self.cfg.favourites = self.launcher.favourites.clone();
+                                    self.cfg.save(&self.exe_dir).ok();
+                                    self.rehover_list();
+                                    self.redraw = true;
+                                }
+                            }
                             Hit::Game(i) => {
                                 self.launcher.selected = i;
                                 self.launcher.scroll_into_view(rows);
@@ -3379,7 +3638,7 @@ impl App {
         if let Some(dir) = self.cfg.whdload.clone() {
             self.whdloads = machine::whdload::find_whdload(&dir);
         }
-        self.launcher = Launcher::new(list_games(self.games_dir.as_deref(), self.floppies_dir.as_deref()));
+        self.launcher = Launcher::with_favourites(list_games(self.games_dir.as_deref(), self.floppies_dir.as_deref()), &self.cfg.favourites);
         self.launcher.status.clear();
         self.doc_files = None; // a ReadMe or Manual may have come or gone
         self.redraw = true;
@@ -3391,7 +3650,7 @@ impl App {
         let start = self.dialog_start(self.cfg.games.as_deref());
         if let Some(dir) = pick_folder(self.hwnd, "Folder with your WHDLoad games (subfolders are searched too)", start.as_deref()) {
             self.games_dir = Some(dir.clone());
-            self.launcher = Launcher::new(list_games(self.games_dir.as_deref(), self.floppies_dir.as_deref()));
+            self.launcher = Launcher::with_favourites(list_games(self.games_dir.as_deref(), self.floppies_dir.as_deref()), &self.cfg.favourites);
             self.cfg.last_folder = Some(dir.clone());
             self.cfg.games = Some(dir);
             self.cfg.cleared.retain(|c| c != "games");
@@ -3407,7 +3666,7 @@ impl App {
         let start = self.dialog_start(self.cfg.floppies.as_deref());
         if let Some(dir) = pick_folder(self.hwnd, "Folder with your floppy games: a folder of .adf or .zip disk images per game", start.as_deref()) {
             self.floppies_dir = Some(dir.clone());
-            self.launcher = Launcher::new(list_games(self.games_dir.as_deref(), self.floppies_dir.as_deref()));
+            self.launcher = Launcher::with_favourites(list_games(self.games_dir.as_deref(), self.floppies_dir.as_deref()), &self.cfg.favourites);
             self.cfg.last_folder = Some(dir.clone());
             self.cfg.floppies = Some(dir);
             self.cfg.cleared.retain(|c| c != "floppies");
@@ -3462,7 +3721,7 @@ impl App {
             self.cfg.cleared.push(name);
         }
         if i >= 2 {
-            self.launcher = Launcher::new(list_games(self.games_dir.as_deref(), self.floppies_dir.as_deref()));
+            self.launcher = Launcher::with_favourites(list_games(self.games_dir.as_deref(), self.floppies_dir.as_deref()), &self.cfg.favourites);
             self.launch_slots = None;
             self.doc_panel = None;
         }
@@ -3651,7 +3910,7 @@ impl App {
             // The game under the mouse, worked out afresh (the list may have scrolled
             // under a still mouse).
             let hover_game = match (self.hover, self.list_hover(self.mouse_pos.0, self.mouse_pos.1)) {
-                (Hover::Game(_), Hover::Game(i)) => Some(i),
+                (Hover::Game(_) | Hover::Star(_), Hover::Game(i) | Hover::Star(i)) => Some(i),
                 _ => None,
             };
             let white = CreateSolidBrush(rgb(0xE0, 0xE8, 0xF8));
@@ -3671,17 +3930,24 @@ impl App {
             };
             let margin = w / 12;
             SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
-            let n = self.launcher.games.len();
             let all = self.launcher.all.len();
+            // (Out of a search the favourites are listed twice.)
+            let n = if self.launcher.searching() { self.launcher.games.len() } else { all };
             let count = if self.launcher.searching() {
                 format!("{n} of {all} game{}", if all == 1 { "" } else { "s" })
             } else {
                 format!("{n} game{}", if n == 1 { "" } else { "s" })
             };
             // Every game listed: WHDLoad ones and floppy ones alike.
-            let tw = text(margin, row_h, &format!("Bootblock  \u{2022}  {count}"));
+            let title = |count: &str| format!("Bootblock  \u{2022}  {count}");
+            let tw = text(margin, row_h, &title(&count));
             // After the count: the Paths menu's button, then close beside it the Refresh
-            // button (look through the folders again).
+            // button (look through the folders again). They stay put as the count changes,
+            // clear of the widest one (only thousands of games push them along).
+            let widest: Vec<u16> = title("999 of 999 games").encode_utf16().collect();
+            let mut room = SIZE::default();
+            GetTextExtentPoint32W(dc, widest.as_ptr(), widest.len() as i32, &mut room);
+            let tw = tw.max(room.cx);
             {
                 let bsz = row_h * 6 / 5;
                 let p = RECT { left: margin + tw + row_h / 2, top: row_h, right: margin + tw + row_h / 2 + row_h * 6, bottom: row_h + bsz };
@@ -3865,7 +4131,15 @@ impl App {
                 }
                 SelectObject(dc, bold);
                 SetTextColor(dc, if lit { rgb(0xFF, 0xE6, 0xB0) } else { rgb(0xFF, 0xB0, 0x40) });
-                let tw = text(margin, y + row_h / 8, &c.to_string());
+                let tw = if c == FAVOURITES {
+                    let size = row_h * 3 / 5;
+                    let (ink, under) = if lit { (0xFF_E6B0, 0x22_3058) } else { (0xFF_B040, 0x10_1830) };
+                    blit_pixels(dc, margin, y + (row_h - size) / 2, size, &star_icon(size, ink, ink, under));
+                    let tx = size + row_h / 5;
+                    tx + text(margin + tx, y + row_h / 8, "Favourites")
+                } else {
+                    text(margin, y + row_h / 8, &c.to_string())
+                };
                 let ly = y + row_h / 2;
                 FillRect(dc, &RECT { left: margin + tw + row_h / 2, top: ly, right: w - margin, bottom: ly + 2 }, if lit { accent_lit } else { accent });
                 SelectObject(dc, font);
@@ -3905,25 +4179,42 @@ impl App {
                                     FillRect(dc, &edge, sel);
                                 }
                             }
+                            // The colour behind it.
+                            let under = if i == self.launcher.selected {
+                                0x30_60B0
+                            } else if hover_game == Some(i) {
+                                0x22_3058
+                            } else {
+                                0x10_1830
+                            };
+                            // At the end of its row a star: gold for a favourite, and an
+                            // outline to make it one on the selected game and under the mouse.
+                            let favourite = self.launcher.is_favourite(&self.launcher.games[i]);
+                            let star = self.star_place(x0).filter(|_| favourite || i == self.launcher.selected || hover_game == Some(i));
+                            let star_room = star.map_or(0, |(l, r)| r - l);
+                            if let Some((l, r)) = star {
+                                let size = row_h * 3 / 5;
+                                let lit = hover_game == Some(i) && self.over_star(self.mouse_pos.0);
+                                let (fill, edge) = match (favourite, lit) {
+                                    (true, false) => (0xFF_B040, 0xFF_B040),
+                                    (true, true) => (0xFF_E6B0, 0xFF_E6B0),
+                                    (false, true) => (under, 0xFF_B040),
+                                    (false, false) => (under, if i == self.launcher.selected { 0xFF_FFFF } else { 0xA8_B8D8 }),
+                                };
+                                blit_pixels(dc, l + (r - l - size) / 2, y + (row_h - size) / 2, size, &star_icon(size, fill, edge, under));
+                            }
                             // A floppy game has a stack of disks after its title.
                             let floppy = !self.launcher.games[i].floppies.is_empty();
                             let icon = row_h * 4 / 5;
                             let icon_room = if floppy { icon + pad / 2 } else { 0 };
-                            let label = fit_title(dc, self.launcher.games[i].title(), cw - pad - pad / 2 - icon_room);
+                            let label = fit_title(dc, self.launcher.games[i].title(), cw - pad - pad / 2 - icon_room - star_room);
                             let v16: Vec<u16> = label.encode_utf16().collect();
                             ExtTextOutW(dc, x0 + pad / 2, y + row_h / 8, ETO_CLIPPED, &cell, v16.as_ptr(), v16.len() as u32, null());
                             if floppy {
                                 let mut sz = SIZE::default();
                                 GetTextExtentPoint32W(dc, v16.as_ptr(), v16.len() as i32, &mut sz);
                                 let ix = x0 + pad / 2 + sz.cx + pad / 3;
-                                if ix + icon <= cell.right {
-                                    let under = if i == self.launcher.selected {
-                                        0x30_60B0
-                                    } else if hover_game == Some(i) {
-                                        0x22_3058
-                                    } else {
-                                        0x10_1830
-                                    };
+                                if ix + icon <= cell.right - star_room {
                                     blit_pixels(dc, ix, y + (row_h - icon) / 2, icon, &floppy_icon(icon, under));
                                 }
                             }
@@ -4364,7 +4655,9 @@ impl App {
             // With buttons or a message over the picture, the frame is put together off
             // screen and copied in one go, so the screen never shows the new picture
             // without them (which flickered).
-            let overlay = self.game_buttons_shown() || self.toast.is_some();
+            // Paused with no buttons up to show it: a note says so.
+            let paused = self.play == Play::Paused && !self.game_buttons_shown();
+            let overlay = self.game_buttons_shown() || self.toast.is_some() || paused;
             let dc = if overlay { self.back_buffer(wdc, w, h) } else { wdc };
             if overlay {
                 PatBlt(dc, 0, 0, w, h, BLACKNESS);
@@ -4425,7 +4718,7 @@ impl App {
                     let (ix, iy) = (b.left + (b.right - b.left - isz) / 2, b.top + (b.bottom - b.top - isz) / 2);
                     blit_pixels(dc, ix, iy, isz, &floppy_icon(isz, under));
                 }
-                self.draw_game_speed(dc, h);
+                self.draw_game_speed(dc);
                 for b in [button_bg, lit, red, white] {
                     DeleteObject(b);
                 }
@@ -4749,12 +5042,15 @@ impl App {
 
     /// The last snapshot message, at the top middle of the window for a moment.
     unsafe fn draw_toast(&mut self, dc: HDC, w: i32) {
-        let Some((msg, until)) = &self.toast else { return };
-        if now(self.qpc_freq) > *until {
+        if self.toast.as_ref().is_some_and(|t| now(self.qpc_freq) > t.1) {
             self.toast = None;
             self.clear_borders = true;
-            return;
         }
+        let msg = match &self.toast {
+            Some((msg, _)) => msg.as_str(),
+            None if self.play == Play::Paused && !self.game_buttons_shown() => "Paused",
+            None => return,
+        };
         let row_h = self.layout().0;
         let face = wide("Segoe UI");
         let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -4777,35 +5073,56 @@ impl App {
     /// Run one frame of the game and wait for its time slot.
     fn game_frame(&mut self) {
         let raw = self.xinput.poll();
-        // Waiting in the Controls menu for a controller button: it goes there.
-        let pad = if self.controls_menu.is_some() {
-            self.controls_pad(raw.map_or(0, |r| r.0));
-            session::Pad::default()
-        } else {
-            raw.map_or_else(session::Pad::default, |(b, x, y)| self.cfg.controls.pad(b, x, y))
-        };
-        // Controller buttons that type Amiga keys (none while the menu has the controller).
-        let buttons = if self.controls_menu.is_some() { 0 } else { raw.map_or(0, |r| r.0) };
+        // With the Controls menu open the controllers work that, not the game.
+        let in_menu = self.controls_menu.is_some();
+        if in_menu {
+            self.controls_pad(raw);
+        }
+        if self.play == Play::Paused {
+            // The same picture again, with what's over it, at the usual pace.
+            self.present();
+            self.wait_for_next_frame();
+            return;
+        }
         let Some(s) = self.session.as_mut() else { return };
-        s.set_pad(pad);
-        s.set_buttons(buttons);
+        for (player, raw) in raw.into_iter().enumerate() {
+            let held = raw.filter(|_| !in_menu);
+            let mut pad = held.map_or_else(session::Pad::default, |(b, x, y)| self.cfg.controls.pad(player, b, x, y));
+            pad.connected = raw.is_some();
+            s.set_pad(player, pad);
+            // Its buttons that type Amiga keys.
+            s.set_buttons(player, held.map_or(0, |r| r.0));
+        }
         // Nothing to see or hear (start-up, loading, black pauses): run flat out, in
         // slices of about 15 ms so the window stays responsive, until the first frame
         // with a picture or a sound, which is shown and played as normal.
         let t0 = now(self.qpc_freq);
         let was_warp = self.warp;
         let mut blank_seen = false;
+        // Fast-forward: several frames in the time of one (fewer if the PC can't).
+        let want = if self.play == Play::Fast { crate::pacing::FAST } else { 1 };
+        let mut ran = 0;
+        self.audio_buf.clear();
         loop {
-            self.audio_buf.clear();
-            s.frame(&mut self.audio_buf);
+            if self.warp {
+                self.audio_buf.clear();
+                ran = 0;
+            }
+            let from = self.audio_buf.len();
+            s.frame(&mut self.audio_buf, want);
+            ran += 1;
             let blank = s.m.picture_blank();
             blank_seen |= blank;
-            let quiet = blank && crate::pacing::is_silent(&self.audio_buf);
+            let quiet = blank && crate::pacing::is_silent(&self.audio_buf[from..]);
             self.quiet_frames = if quiet { self.quiet_frames.saturating_add(1) } else { 0 };
             self.warp = self.quiet_frames >= crate::pacing::QUIET_TO_WARP && !s.finished();
-            if !self.warp || now(self.qpc_freq) - t0 > 0.015 {
+            if (!self.warp && ran >= want) || now(self.qpc_freq) - t0 > 0.015 {
                 break;
             }
+        }
+        if want > 1 {
+            let frame = self.audio_buf.len() / ran.max(1);
+            self.audio_buf = crate::pacing::fast_sound(&self.audio_buf, frame, &mut self.fast_tail);
         }
         if was_warp {
             self.next_frame = now(self.qpc_freq);
@@ -4826,8 +5143,12 @@ impl App {
             self.end_game();
             return;
         }
-        // Frame pacing: none while warping; by the display when locked to it (done in
-        // present), else by timer.
+        self.wait_for_next_frame();
+    }
+
+    /// Frame pacing: none while warping; by the display when locked to it (done in
+    /// present), else by timer.
+    fn wait_for_next_frame(&mut self) {
         if self.warp {
             self.next_frame = now(self.qpc_freq);
             return;
@@ -4910,6 +5231,10 @@ enum Hover {
     /// In a floppy game: the disk button, and a disk in its list.
     DiskButton,
     DiskRow(usize),
+    /// In a game: Pause (0) and Fast-forward (1).
+    Play(usize),
+    /// A game's star in the list (by index into its games).
+    Star(usize),
     /// A game in the list (by index into its games).
     Game(usize),
     /// The Kickstart, WHDLoad or Games folder button (0, 1, 2).
@@ -5052,7 +5377,7 @@ pub fn run() {
         roms,
         kick_missing,
         whdloads,
-        launcher: Launcher::new(list_games(games_dir.as_deref(), floppies_dir.as_deref())),
+        launcher: Launcher::with_favourites(list_games(games_dir.as_deref(), floppies_dir.as_deref()), &cfg.favourites),
         games_dir,
         floppies_dir,
         kick_button: RECT::default(),
@@ -5079,6 +5404,9 @@ pub fn run() {
         load_button: RECT::default(),
 
         game_speed_buttons: [RECT::default(); 3],
+        play_buttons: [RECT::default(); 2],
+        play: Play::Normal,
+        fast_tail: Vec::new(),
         controls_menu: None,
         delete_confirm: None,
         doc_files: None,
@@ -5124,7 +5452,7 @@ pub fn run() {
     // Started with a game folder on the command line (or dropped onto the program)?
     if let Some(arg) = std::env::args_os().nth(1) {
         if let Some(g) = machine::whdload::game_in_dir(Path::new(&arg)) {
-            app.launcher = Launcher::new(vec![g]);
+            app.launcher = Launcher::with_favourites(vec![g], &[]);
             app.start_game();
         }
     }
@@ -5173,8 +5501,8 @@ pub fn run() {
             if app.controls_menu.is_some() {
                 // The Controls menu may be waiting for a controller button: look ~60
                 // times a second rather than only when a message comes.
-                let b = app.xinput.poll().map_or(0, |r| r.0);
-                app.controls_pad(b);
+                let pads = app.xinput.poll();
+                app.controls_pad(pads);
                 unsafe { Sleep(15) };
             } else {
                 unsafe { WaitMessage() };
