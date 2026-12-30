@@ -94,8 +94,8 @@ pub struct Slave {
     pub name: String,
     pub copyright: String,
     pub info: String,
-    /// Kickstart image file name for kickemu slaves (e.g. "40068.a1200"), if any.
-    /// Kickstart images the slave accepts (any one will do), from Devs:Kickstarts.
+    /// Kickstart images a kickemu slave accepts (any one will do), from Devs:Kickstarts,
+    /// e.g. "kick40068.a1200"; none for other slaves.
     pub kick_names: Vec<String>,
     pub kick_size: u32,
 }
@@ -179,8 +179,28 @@ pub fn parse_slave(file: &[u8]) -> Option<Slave> {
             }
         }
         sl.kick_size = be32(h, 44)?;
+    } else {
+        // Older slaves have no place to say so: they ask WHDLoad for the image themselves
+        // once they run, by a name somewhere in their code (King's Quest 6).
+        sl.kick_names = kick_names_in(h);
     }
     Some(sl)
+}
+
+/// Kickstart image names in a slave's code: "34005.a500", with or without "kick" before it.
+fn kick_names_in(code: &[u8]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (i, w) in code.windows(8).enumerate() {
+        let number = w[..5].iter().all(u8::is_ascii_digit) && (i == 0 || !code[i - 1].is_ascii_digit());
+        if number && w[5] == b'.' && w[6].eq_ignore_ascii_case(&b'a') && w[7].is_ascii_digit() {
+            let model = code[i + 7..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let name: String = "kick".chars().chain(code[i..i + 7 + model].iter().map(|&c| c as char)).collect();
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// A WHDLoad game found in the games folder.
@@ -1149,6 +1169,10 @@ mod tests {
         h[48..50].copy_from_slice(&0x1234u16.to_be_bytes());
         h[42..44].copy_from_slice(&96u16.to_be_bytes());
         assert_eq!(parse_slave(&wrap_header(&h)).unwrap().kick_names, ["kick34005.a500"]);
+        // An older slave (version 15) has no field for it: the names are found in its code.
+        h[12..14].copy_from_slice(&15u16.to_be_bytes());
+        assert_eq!(parse_slave(&wrap_header(&h)).unwrap().kick_names, ["kick33180.A500", "kick34005.a500"]);
+        assert_eq!(kick_names_in(b"kick40068.A1200\0x40068.a1200\0134005.a500 34005.b500 34005.a"), ["kick40068.A1200"]);
     }
 
     fn fake_slave() -> Vec<u8> {

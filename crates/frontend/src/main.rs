@@ -18,6 +18,7 @@ mod icon_art;
 mod keymap;
 mod launcher;
 mod pacing;
+mod pick;
 mod scale;
 mod session;
 mod snapshots;

@@ -45,8 +45,8 @@ struct Input {
     joy_keys: [bool; 6],
     /// Each player's controller.
     pads: [Pad; 2],
-    /// The controllers' buttons last seen (for buttons that type Amiga keys).
-    buttons: [u16; 2],
+    /// Player 1's controller's buttons last seen (for buttons that type Amiga keys).
+    buttons: u16,
     mouse_frac: (i32, i32),
     mouse_buttons: (bool, bool),
 }
@@ -193,15 +193,15 @@ impl Session {
         }
     }
 
-    /// Player `player`'s controller's buttons now: those that type Amiga keys press and let
+    /// Player 1's controller's buttons now: those that type Amiga keys press and let
     /// go of them.
-    pub fn set_buttons(&mut self, player: usize, buttons: u16) {
-        let before = std::mem::replace(&mut self.input.buttons[player], buttons);
+    pub fn set_buttons(&mut self, buttons: u16) {
+        let before = std::mem::replace(&mut self.input.buttons, buttons);
         let changed = before ^ buttons;
         if changed == 0 {
             return;
         }
-        for (bit, code) in self.controls.amiga_buttons(player) {
+        for (bit, code) in self.controls.amiga_buttons() {
             if changed & bit != 0 {
                 self.amiga_key(code, buttons & bit != 0);
             }
@@ -255,7 +255,7 @@ impl Session {
             self.m.key(code, false);
         }
         self.input.joy_keys = [false; 6];
-        self.input.buttons = [0; 2];
+        self.input.buttons = 0;
         self.mouse_buttons(false, false);
     }
 

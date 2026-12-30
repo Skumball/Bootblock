@@ -57,8 +57,9 @@ keypad (8, 4, 5, 6 to move, 0 and `.` to fire). Plug in a second controller for 
 it takes the mouse's port, and using the mouse takes it back.
 
 Change any of it from the **Controls** button, where you can also put Amiga keys on
-controller buttons and, with two controllers plugged in, switch to player 2's. Profiles keep different sets of controls: right-click the button to
-switch between them. A **WASD** profile is included.
+controller buttons and, with two controllers plugged in, switch to player 2's. Profiles
+keep different sets of controls (**WASD** is included): the arrow beside the button
+switches between them.
 
 ## Floppy games
 

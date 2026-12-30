@@ -1,6 +1,6 @@
 //! The controls: which keyboard keys and controller buttons work the joystick's six
 //! actions (port 2), which buttons of a second controller work the second player's
-//! (port 1), and which type each Amiga key. Chosen in the Controls menu, kept in
+//! (port 1), and which of the first player's type each Amiga key. Chosen in the Controls menu, kept in
 //! the settings file.
 
 use crate::keymap;
@@ -14,27 +14,11 @@ pub const ACTIONS: [&str; 6] = ["Up", "Down", "Left", "Right", "Fire", "Fire 2"]
 /// (XInput button bits) for each action. The controller's left stick always moves the
 /// joystick too.
 /// Something that can type an Amiga key: a PC key (set-1 scan code) or a controller
-/// button (XInput bit), the first controller's or the second's.
+/// button (XInput bit) of the first player's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     Key(u16),
     Button(u16),
-    Button2(u16),
-}
-
-impl Input {
-    /// Button `bit` of player `player`'s controller (0 or 1).
-    pub fn pad(player: usize, bit: u16) -> Input {
-        if player == 0 { Input::Button(bit) } else { Input::Button2(bit) }
-    }
-
-    /// The button, if this is one of player `player`'s controller.
-    fn button_of(self, player: usize) -> Option<u16> {
-        match (self, player) {
-            (Input::Button(b), 0) | (Input::Button2(b), 1) => Some(b),
-            _ => None,
-        }
-    }
 }
 
 /// An Amiga key holds at most this many inputs.
@@ -45,7 +29,7 @@ pub const MAX_INPUTS: usize = 2;
 pub struct Controls {
     pub keys: [u16; 6],
     pub buttons: [u16; 6],
-    /// The second player's controller buttons (it has no keys).
+    /// The second player's controller buttons: a joystick only, as on an Amiga (no keys).
     pub buttons2: [u16; 6],
     /// Amiga keys set in the menu (Amiga key code, its inputs, up to `MAX_INPUTS`, the
     /// oldest first). Every other Amiga key is typed by its own PC key, unless that key
@@ -60,7 +44,7 @@ pub struct TypedBy {
     pub own_key: bool,
     /// Another PC key given to it.
     pub new_key: bool,
-    /// A button of the controller shown.
+    /// A controller button.
     pub button: bool,
 }
 
@@ -128,22 +112,10 @@ impl Controls {
 
     /// Player `player`'s controls as they were to start with; the other's stay.
     pub fn reset(&mut self, player: usize) {
-        let other = 1 - player;
-        let kept: Vec<(u8, Input)> = self.amiga.iter().flat_map(|(a, v)| v.iter().filter(|i| i.button_of(other).is_some()).map(|i| (*a, *i))).collect();
         if player == 0 {
             *self = Controls { buttons2: self.buttons2, ..Controls::default() };
-            for (a, i) in kept {
-                self.bind(a, i);
-            }
         } else {
             self.buttons2 = PAD;
-            for (a, v) in std::mem::take(&mut self.amiga) {
-                let left: Vec<Input> = v.iter().copied().filter(|i| i.button_of(1).is_none()).collect();
-                // (One that only had those goes back to its own key.)
-                if !left.is_empty() || v.is_empty() {
-                    self.set_list(a, left);
-                }
-            }
         }
     }
 
@@ -164,14 +136,14 @@ impl Controls {
             .collect()
     }
 
-    /// Which kinds of input type Amiga key `a`, as player `player`'s controls show it.
-    pub fn typed_by(&self, a: u8, player: usize) -> TypedBy {
+    /// Which kinds of input type Amiga key `a`.
+    pub fn typed_by(&self, a: u8) -> TypedBy {
         let own = keymap::primary_scancode(a).map(Input::Key);
         let inputs = self.inputs(a);
         TypedBy {
             own_key: inputs.iter().any(|&i| Some(i) == own),
             new_key: inputs.iter().any(|&i| matches!(i, Input::Key(_)) && Some(i) != own),
-            button: inputs.iter().any(|i| i.button_of(player).is_some()),
+            button: inputs.iter().any(|i| matches!(i, Input::Button(_))),
         }
     }
 
@@ -193,9 +165,9 @@ impl Controls {
         self.amiga.iter().find(|m| m.1.contains(&Input::Button(bit))).map(|m| m.0)
     }
 
-    /// Player `player`'s controller buttons that type Amiga keys.
-    pub fn amiga_buttons(&self, player: usize) -> Vec<(u16, u8)> {
-        self.amiga.iter().flat_map(|(a, v)| v.iter().filter_map(move |i| i.button_of(player).map(|b| (b, *a)))).collect()
+    /// Controller buttons that type Amiga keys.
+    pub fn amiga_buttons(&self) -> Vec<(u16, u8)> {
+        self.amiga.iter().flat_map(|(a, v)| v.iter().filter_map(move |i| if let Input::Button(b) = i { Some((*b, *a)) } else { None })).collect()
     }
 
     /// Give Amiga key `a` input `i` too (dropping its oldest if it has two already); an
@@ -213,7 +185,6 @@ impl Controls {
         match i {
             Input::Key(sc) => self.keys.iter_mut().filter(|k| **k == sc).for_each(|k| *k = 0),
             Input::Button(b) => self.buttons.iter_mut().filter(|x| **x == b).for_each(|x| *x = 0),
-            Input::Button2(b) => self.buttons2.iter_mut().filter(|x| **x == b).for_each(|x| *x = 0),
         }
         for m in self.amiga.iter_mut() {
             m.1.retain(|x| *x != i);
@@ -262,20 +233,23 @@ impl Controls {
         }
     }
 
-    /// As `set_key`, for a button of player `player`'s controller (taken off any Amiga key).
+    /// As `set_key`, for a button of player `player`'s controller (player 1's
+    /// is taken off any Amiga key).
     pub fn set_button(&mut self, player: usize, i: usize, bit: u16) {
         let buttons = self.buttons_mut(player);
         if let Some(j) = buttons.iter().position(|&b| b == bit && b != 0) {
             buttons[j] = buttons[i];
         }
         buttons[i] = bit;
-        for m in self.amiga.iter_mut() {
-            m.1.retain(|x| *x != Input::pad(player, bit));
+        if player == 0 {
+            for m in self.amiga.iter_mut() {
+                m.1.retain(|x| *x != Input::Button(bit));
+            }
         }
     }
 
     /// For the settings file: "40=K39+B8000,5F=K1E" (Amiga key = its inputs, K for a
-    /// key, B for a button, C for the second controller's, hexadecimal; an Amiga key with none: "41=").
+    /// key, B for a button, hexadecimal; an Amiga key with none: "41=").
     pub fn amiga_text(&self) -> String {
         self.amiga
             .iter()
@@ -285,7 +259,6 @@ impl Controls {
                     .map(|i| match i {
                         Input::Key(k) => format!("K{k:X}"),
                         Input::Button(b) => format!("B{b:X}"),
-                        Input::Button2(b) => format!("C{b:X}"),
                     })
                     .collect();
                 format!("{a:X}={}", inputs.join("+"))
@@ -309,13 +282,13 @@ impl Controls {
                         match &x[..1] {
                             "K" => Some(Input::Key(n)),
                             "B" => Some(Input::Button(n)),
-                            "C" => Some(Input::Button2(n)),
                             _ => None,
                         }
                     })
                     .take(MAX_INPUTS)
                     .collect();
-                Some((a, inputs))
+                // (Nothing in it this version knows: the key keeps its own.)
+                (rest.trim().is_empty() || !inputs.is_empty()).then_some((a, inputs))
             })
             .collect()
     }
@@ -415,7 +388,7 @@ mod tests {
         c.bind(0x44, Input::Button(0x1000)); // A: Return, taken from the joystick's fire
         assert_eq!((c.amiga_for_button(0x1000), c.buttons[4]), (Some(0x44), 0));
         assert!(!c.pad(0, 0x1000, 0, 0).fire);
-        assert_eq!(c.amiga_buttons(0), [(0x1000, 0x44)]);
+        assert_eq!(c.amiga_buttons(), [(0x1000, 0x44)]);
         // Given back to the joystick: off the Amiga key.
         c.set_button(0, 4, 0x1000);
         assert_eq!(c.amiga_for_button(0x1000), None);
@@ -426,7 +399,7 @@ mod tests {
     #[test]
     fn each_kind_of_input_shows_on_its_own() {
         let by = |c: &Controls, a| {
-            let t = c.typed_by(a, 0);
+            let t = c.typed_by(a);
             (t.own_key, t.new_key, t.button)
         };
         let mut c = Controls::default();
@@ -451,20 +424,18 @@ mod tests {
         c.set_button(1, 4, 0x4000); // player 2 fires with X
         assert!(c.pad(1, 0x4000, 0, 0).fire && !c.pad(1, 0x1000, 0, 0).fire);
         assert!(c.pad(0, 0x1000, 0, 0).fire && !c.pad(0, 0x4000, 0, 0).fire);
-        // The same button types a different Amiga key on each controller.
-        c.bind(0x40, Input::pad(0, 0x8000));
-        c.bind(0x44, Input::pad(1, 0x8000));
-        assert_eq!((c.amiga_buttons(0), c.amiga_buttons(1)), (vec![(0x8000, 0x40)], vec![(0x8000, 0x44)]));
-        assert!(c.typed_by(0x40, 0).button && !c.typed_by(0x40, 1).button);
-        assert_eq!(Controls::parse_amiga(&c.amiga_text()), c.amiga);
+        // Their buttons are only a joystick: player 1's that type Amiga keys stay as they are.
+        c.bind(0x40, Input::Button(0x4000));
+        c.set_button(1, 5, 0x8000);
+        assert_eq!(c.amiga_buttons(), [(0x4000, 0x40)]);
+        c.set_button(1, 5, 0x4000); // on Fire already: the two change places
+        assert_eq!((c.buttons2[4], c.buttons2[5], c.amiga_buttons().len()), (0x8000, 0x4000, 1));
         // Defaults put back one player's and leave the other's.
         let mut d = c.clone();
         d.reset(1);
-        assert_eq!((d.buttons2, d.amiga_buttons(0).len(), d.inputs(0x44)), (d.buttons, 1, vec![Input::Key(0x1C)]));
-        let mut d = c.clone();
-        d.keys[0] = 0x39;
-        d.reset(0);
-        assert_eq!((d.keys, d.buttons2[4], d.amiga_buttons(0).len()), (Controls::default().keys, 0x4000, 0));
-        assert_eq!(d.inputs(0x44), [Input::Key(0x1C), Input::Button2(0x8000)]);
+        assert_eq!((d.buttons2, d.amiga_buttons().len()), (d.buttons, 1));
+        c.keys[0] = 0x39;
+        c.reset(0);
+        assert_eq!((c.keys, c.buttons2[4], c.amiga_buttons().len()), (Controls::default().keys, 0x8000, 0));
     }
 }

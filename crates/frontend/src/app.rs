@@ -8,6 +8,7 @@ use crate::config::{self, Config, Speed};
 use crate::controls;
 use crate::docs::{self, Doc};
 use crate::launcher::{FAVOURITES, Hit, Launcher, Nav, Row};
+use crate::pick::{self, Pick};
 use crate::scale::{self, AutoView, Scaler};
 use crate::session::{self, KeyAction, Session};
 use crate::snapshots::{self, SlotInfo, SLOTS};
@@ -34,8 +35,6 @@ enum Event {
     Click { x: i32, y: i32, double: bool },
     MouseMove { x: i32, y: i32 },
     MouseUp,
-    /// The right button let go over the window.
-    RightClick { x: i32, y: i32 },
     Activate(bool),
     Paint,
     Close,
@@ -126,10 +125,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             push(Event::MouseUp);
-            0
-        }
-        WM_RBUTTONUP => {
-            push(Event::RightClick { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 });
             0
         }
         WM_ACTIVATE => {
@@ -525,6 +520,10 @@ struct App {
     snap_menu: Option<SnapMenu>,
     /// The floppy disk list (F11, or the disk button with the mouse let go).
     disk_menu: Option<DiskMenu>,
+    /// A drop-down list, while it's open (see `pick`).
+    pick: Option<Pick>,
+    /// A letter was typed to pick from it, and is still held: its repeats aren't a search.
+    pick_typed: bool,
     /// Keys the disk list took: their releases aren't the Amiga's either.
     swallow_up: Vec<u16>,
     /// A short message over the game ("Saved to slot 2") and when it goes.
@@ -557,7 +556,7 @@ enum Play {
 }
 
 /// The Controls menu's first heading, and the players its drop-down offers.
-const JOYSTICK_HEADING: &str = "Joystick controls";
+const CONTROLS_HEADING: &str = "Controls for";
 const PLAYERS: [&str; 2] = ["Player 1", "Player 2"];
 
 /// The Controls menu: the action whose key (true) or controller button (false) is being
@@ -588,7 +587,6 @@ impl ControlsMenu {
             && match i {
                 controls::Input::Key(k) => k != 0 && self.held_keys.contains(&k),
                 controls::Input::Button(b) => b != 0 && self.buttons_held(0) & b != 0,
-                controls::Input::Button2(b) => b != 0 && self.buttons_held(1) & b != 0,
             }
     }
 }
@@ -816,6 +814,33 @@ fn play_icon(size: i32, picture: Play, ink: u32, bg: u32) -> Vec<u32> {
             let at = |p: i32, k: i32| (p as f64 + (k as f64 + 0.5) / N as f64 - half) / half;
             let hits = (0..N * N).filter(|k| inside(at(px, k % N), at(py, k / N))).count() as u32;
             let n = (N * N) as u32;
+            let mix = |sh: u32| (((ink >> sh) & 0xFF) * hits + ((bg >> sh) & 0xFF) * (n - hits)) / n << sh;
+            out.push(mix(16) | mix(8) | mix(0));
+        }
+    }
+    out
+}
+
+/// A tick, `size` pixels square (0x00RRGGBB, top row first), in `ink` on `bg`. Drawn
+/// smoothly, as the refresh icon.
+fn tick_icon(size: i32, ink: u32, bg: u32) -> Vec<u32> {
+    // How far (x, y) is from the line from `a` to `b`.
+    let off = |x: f64, y: f64, a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        (x - a.0 - t * dx).hypot(y - a.1 - t * dy)
+    };
+    let (start, turn, end) = ((0.12, 0.55), (0.38, 0.80), (0.88, 0.24));
+    const N: i32 = 4;
+    let mut out = Vec::with_capacity((size * size) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let at = |p: i32, k: i32| (p as f64 + (k as f64 + 0.5) / N as f64) / size as f64;
+            let hit = |k: &i32| {
+                let (x, y) = (at(px, k % N), at(py, k / N));
+                off(x, y, start, turn).min(off(x, y, turn, end)) <= 0.075
+            };
+            let (hits, n) = ((0..N * N).filter(hit).count() as u32, (N * N) as u32);
             let mix = |sh: u32| (((ink >> sh) & 0xFF) * hits + ((bg >> sh) & 0xFF) * (n - hits)) / n << sh;
             out.push(mix(16) | mix(8) | mix(0));
         }
@@ -1651,17 +1676,25 @@ impl App {
         let gap = row_h / 3;
         let close = RECT { left: w - margin - bsz, top: by0, right: w - margin, bottom: by0 + bsz };
         let window = RECT { left: close.left - bsz - gap, top: by0, right: close.left - gap, bottom: by0 + bsz };
-        // The Controls button (see `controls_button`) sits between window and help.
-        let help = RECT { left: window.left - 2 * (bsz + gap), top: by0, right: window.left - bsz - 2 * gap, bottom: by0 + bsz };
+        // The Controls button and its arrow (see `controls_button`) sit between window and help.
+        let right = window.left - 2 * gap - bsz - row_h * 2 / 3;
+        let help = RECT { left: right - bsz, top: by0, right, bottom: by0 + bsz };
         [help, window, close]
     }
 
     /// The Controls button (a joystick): left of the window button, in the list and in a
-    /// game with the mouse let go.
+    /// game with the mouse let go, with an arrow for the profiles joined to its right.
     fn controls_button(&self) -> RECT {
+        let arrow = self.profiles_button();
+        RECT { left: arrow.left - (arrow.bottom - arrow.top), right: arrow.left, ..arrow }
+    }
+
+    /// The arrow beside the Controls button: a quick list of the profiles.
+    fn profiles_button(&self) -> RECT {
         let [_, window, _] = self.top_buttons();
-        let (bsz, gap) = (window.right - window.left, self.layout().0 / 3);
-        RECT { left: window.left - bsz - gap, right: window.left - gap, ..window }
+        let row_h = self.layout().0;
+        let right = window.left - row_h / 3;
+        RECT { left: right - row_h * 2 / 3, right, ..window }
     }
 
     /// In a game with the mouse let go: restart (top row, between back and window), and
@@ -1906,7 +1939,7 @@ impl App {
     /// Screen line of the letter heading under the mouse, if it's over one (none while
     /// the Controls or Paths menu is open: the list behind it doesn't respond).
     fn heading_under_mouse(&self) -> Option<usize> {
-        if self.session.is_some() || self.controls_menu.is_some() || self.doc_panel.is_some() || self.paths_open {
+        if self.session.is_some() || self.controls_menu.is_some() || self.doc_panel.is_some() || self.paths_open || self.pick.is_some() {
             return None;
         }
         let line = self.line_at(self.mouse_pos.1)?;
@@ -1978,34 +2011,89 @@ impl App {
         (y >= top && y < top + rows as i32 * row_h).then(|| ((y - top) / row_h) as usize)
     }
 
-    /// The letter menu: pick a shelf to jump to.
-    fn shelf_menu(&mut self, x: i32, y: i32, current: char) {
-        let shelves = self.launcher.shelves();
-        unsafe {
-            let menu = CreatePopupMenu();
-            for (i, c) in shelves.iter().enumerate() {
-                let mut flags = MF_STRING;
-                if *c == current {
-                    flags |= MF_CHECKED;
-                }
-                if i > 0 && i % 9 == 0 {
-                    flags |= MF_MENUBARBREAK;
-                }
-                let label = wide(&if *c == FAVOURITES { format!("{c} Favourites") } else { format!("&{c}") });
-                AppendMenuW(menu, flags, i + 1, label.as_ptr());
+    /// The letter menu, below the heading on list line `line` clicked at `x`: pick a shelf to
+    /// jump to.
+    fn shelf_menu(&mut self, x: i32, line: usize, current: char) {
+        let window = client_size(self.hwnd);
+        let (row_h, top, _) = self.layout();
+        let x = (x - row_h).max(window.0 / 12);
+        let y = top + (line as i32 + 1) * row_h;
+        self.open_pick(Pick::letters(&self.launcher.shelves(), current, x, y, row_h, window));
+    }
+
+    /// Open one of Bootblock's drop-down lists: it takes the mouse and the keys until
+    /// something is picked or it's closed. A game goes on behind it.
+    fn open_pick(&mut self, pick: Pick) {
+        if self.controls_menu.is_some() {
+            // Open as well: a name being typed is kept, and no key is waited for.
+            self.finish_rename(true);
+            if let Some(m) = self.controls_menu.as_mut() {
+                m.waiting = None;
             }
-            let mut pt = POINT { x, y };
-            ClientToScreen(self.hwnd, &mut pt);
-            let id = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, self.hwnd, null());
-            DestroyMenu(menu);
-            if id > 0 {
-                if let Some(&c) = shelves.get(id as usize - 1) {
-                    let rows = self.rows();
-                    self.launcher.open_shelf(c, rows);
+        }
+        self.pick = Some(pick);
+        self.hover = Hover::None;
+        self.hover_heading = None;
+        self.redraw = true;
+    }
+
+    fn close_pick(&mut self) {
+        self.pick = None;
+        self.redraw = true;
+    }
+
+    /// Item `i` of the open list picked.
+    fn picked(&mut self, i: usize) {
+        let Some(p) = self.pick.take() else { return };
+        self.redraw = true;
+        match p.kind {
+            pick::Kind::Shelf => {
+                let label = &p.items[i].label;
+                let letter = if label.len() > 1 { FAVOURITES } else { label.chars().next().unwrap_or('#') };
+                let rows = self.rows();
+                self.launcher.open_shelf(letter, rows);
+            }
+            pick::Kind::Profile => {
+                if i != self.cfg.profile {
+                    self.cfg.switch_profile(i);
+                    self.controls_changed();
+                }
+            }
+            pick::Kind::Player => {
+                if let Some(m) = self.controls_menu.as_mut() {
+                    m.player = i;
                 }
             }
         }
-        self.redraw = true;
+    }
+
+    /// A key with a drop-down list open. True if the list took it.
+    fn pick_key(&mut self, scancode: u16, repeat: bool) -> bool {
+        let dir = match scancode {
+            0xE048 => Some(pick::Dir::Up),
+            0xE050 => Some(pick::Dir::Down),
+            0xE04B => Some(pick::Dir::Left),
+            0xE04D => Some(pick::Dir::Right),
+            _ => None,
+        };
+        match scancode {
+            _ if dir.is_some() => {
+                if let (Some(p), Some(d)) = (self.pick.as_mut(), dir) {
+                    p.go(d);
+                }
+                self.redraw = true;
+            }
+            0x1C | 0xE01C if !repeat => {
+                if let Some(i) = self.pick.as_ref().and_then(|p| p.sel) {
+                    self.picked(i);
+                }
+            }
+            0x01 if !repeat => self.close_pick(),
+            // Back to the list from a game, as always.
+            crate::keymap::SC_F12 if self.session.is_some() && self.controls_menu.is_none() => return false,
+            _ => {}
+        }
+        true
     }
 
     /// Show Bootblock full screen on the monitor it's on, or in a window with a frame
@@ -2113,81 +2201,33 @@ impl App {
         }
     }
 
-    /// A right click: on the Controls button (in the list, or in a game with the mouse let
-    /// go), a quick list of the profiles.
-    fn right_click(&mut self, x: i32, y: i32) {
-        let r = self.controls_button();
-        let on_button = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        // Behind the Paths menu or an open ReadMe the button doesn't respond.
-        let covered = self.session.is_none() && (self.paths_open || self.doc_panel.is_some());
-        if on_button && !covered && (self.session.is_none() || self.mouse_released) {
-            self.profile_menu(r);
-        }
-    }
-
     /// The players in a list below their drop-down in the Controls menu: whose controller it
     /// shows and sets.
     fn player_menu(&mut self) {
         let r = self.controls_menu_layout().player;
         let now = self.controls_menu.as_ref().map_or(0, |m| m.player);
-        let names = PLAYERS.map(String::from);
-        let picked = self.pick_from_list(r, &names, now);
-        if let (Some(m), Some(i)) = (self.controls_menu.as_mut(), picked) {
-            m.player = i;
-        }
+        let row_h = self.layout().0;
+        let width = r.right - r.left - 2 * (row_h / 5);
+        let window = client_size(self.hwnd);
+        self.open_pick(Pick::list(pick::Kind::Player, &PLAYERS.map(String::from), now, r.left, r.bottom + row_h / 8, false, width, row_h, window));
     }
 
-    /// The profiles in a list below the Controls button at `button`, the one in use ticked:
-    /// the one picked is used from now on, in the running game too.
-    fn profile_menu(&mut self, button: RECT) {
+    /// The profiles in a list below the arrow beside the Controls button: the one picked is
+    /// used from now on, in the running game too.
+    fn profile_menu(&mut self) {
+        self.snap_menu = None;
+        self.delete_confirm = None;
+        let r = self.profiles_button();
+        let row_h = self.layout().0;
         let names: Vec<String> = self.cfg.profiles.iter().map(|p| p.0.clone()).collect();
-        if let Some(i) = self.pick_from_list(button, &names, self.cfg.profile) {
-            if i != self.cfg.profile {
-                self.cfg.switch_profile(i);
-                self.controls_changed();
-            }
-        }
-    }
-
-    /// Pick one of `names` from a list below `button`, number `now` ticked.
-    fn pick_from_list(&mut self, button: RECT, names: &[String], now_in_use: usize) -> Option<usize> {
-        if self.controls_menu.is_some() {
-            // Open as well: a name being typed is kept, and no key is waited for.
-            self.finish_rename(true);
-            if let Some(m) = self.controls_menu.as_mut() {
-                m.waiting = None;
-            }
-        }
-        // The game stands still while the list is open: nothing stays held in it, and the
-        // keys work the list, not the game.
-        if let Some(s) = self.session.as_mut() {
-            s.release_all();
-        }
-        KEYS_FROM_HOOK.with(|f| f.set(false));
-        HOOK_HELD.with(|h| *h.borrow_mut() = [false; 512]);
-        let id = unsafe {
-            let menu = CreatePopupMenu();
-            for (i, name) in names.iter().enumerate() {
-                let flags = if i == now_in_use { MF_STRING | MF_CHECKED } else { MF_STRING };
-                // (A single & would underline the next letter.)
-                let label = wide(&name.replace('&', "&&"));
-                AppendMenuW(menu, flags, i + 1, label.as_ptr());
-            }
-            let mut pt = POINT { x: button.left, y: button.bottom };
-            ClientToScreen(self.hwnd, &mut pt);
-            let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.hwnd, null());
-            DestroyMenu(menu);
-            id
-        };
-        // Keys and clicks meant for the list don't reach what's behind it (the rest, such as
-        // the window having lost the focus, still counts).
-        EVENTS.with(|q| q.borrow_mut().retain(|e| !matches!(e, Event::Key { .. } | Event::Char(_) | Event::Mouse { .. } | Event::Click { .. } | Event::RightClick { .. } | Event::MouseUp)));
-        self.clear_borders = true;
-        self.redraw = true;
-        (id > 0).then(|| id as usize - 1)
+        let widest = names.iter().map(|n| Self::bold_width(row_h, n)).max().unwrap_or(0);
+        let width = (widest + row_h * 8 / 5).max(row_h * 26 / 5);
+        let window = client_size(self.hwnd);
+        self.open_pick(Pick::list(pick::Kind::Profile, &names, self.cfg.profile, r.right, r.bottom + row_h / 8, true, width, row_h, window));
     }
 
     fn toggle_controls_menu(&mut self) {
+        self.pick = None;
         if self.controls_menu.take().is_none() {
             self.snap_menu = None;
             self.disk_menu = None;
@@ -2217,19 +2257,19 @@ impl App {
         let key_h = row_h * 21 / 20;
         let kb_h = key_h * crate::amiga_keys::ROWS as i32 + key_h / 3;
         let width = (pad + label_w + 2 * (gap + cell_w) + pad).max(pad + kb_w + pad);
-        // Title, column headings, six actions; the keyboard's heading, the keyboard, its
+        // Title and its line, headings, six actions; the keyboard's heading, the keyboard, its
         // line; the note, the buttons.
         let height = pad + row_h + row_h + 6 * line + row_h / 2 + row_h + kb_h + row_h / 3 + row_h + row_h + line + pad;
         let panel = RECT { left: (w - width) / 2, top: (h - height) / 2, right: (w + width) / 2, bottom: (h + height) / 2 };
         let x0 = panel.left + pad + label_w + gap;
         let cells = std::array::from_fn(|i| {
-            let t = panel.top + pad + 2 * row_h + i as i32 * line;
+            let t = panel.top + pad + 2 * row_h + row_h / 2 + i as i32 * line;
             std::array::from_fn(|c| {
                 let l = x0 + c as i32 * (cell_w + gap);
                 RECT { left: l, top: t, right: l + cell_w, bottom: t + row_h }
             })
         });
-        let kb_head = panel.top + pad + 2 * row_h + 6 * line + row_h / 2;
+        let kb_head = panel.top + pad + 2 * row_h + row_h / 2 + 6 * line + row_h / 4;
         let kb_top = kb_head + row_h;
         let kb_left = panel.left + (width - kb_w) / 2;
         let gapk = (row_h / 12).max(2);
@@ -2258,7 +2298,7 @@ impl App {
             x = r.right + gap / 2 + if i == 2 { gap } else { 0 };
             r
         });
-        let l = panel.left + pad + Self::bold_width(row_h, JOYSTICK_HEADING) + row_h / 2;
+        let l = panel.left + pad + Self::bold_width(row_h, CONTROLS_HEADING) + row_h / 2;
         let player = RECT { left: l, top: panel.top + pad, right: l + row_h * 5, bottom: panel.top + pad + row_h };
         MenuLayout { panel, player, cells, defaults, close, kb_head, keys, info, profile_label, profile }
     }
@@ -2331,12 +2371,16 @@ impl App {
         };
         let ty = row_h / 8;
         SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
-        text(panel.left + pad, panel.top + pad, JOYSTICK_HEADING);
-        // Whose controller: a drop-down, dimmed until a second one is plugged in.
+        // Whose controls: a drop-down, dimmed until a second controller is plugged in. All of
+        // the menu is for them, so a line parts it from the rest.
+        text(panel.left + pad, panel.top + pad + ty, CONTROLS_HEADING);
+        let rule = panel.top + pad + row_h + row_h / 4;
+        FillRect(dc, &RECT { left: panel.left + pad, top: rule, right: panel.right - pad, bottom: rule + 2 }, frame);
         let player = menu.player;
         {
             let r = lay.player;
-            FillRect(dc, &r, if menu.two && self.hover == Hover::ControlsCell(8, true) { lit } else { cell_bg });
+            let open = self.pick.as_ref().is_some_and(|p| p.kind == pick::Kind::Player);
+            FillRect(dc, &r, if menu.two && (open || self.hover == Hover::ControlsCell(8, true)) { lit } else { cell_bg });
             let ink = if menu.two { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0x60, 0x70, 0x90) };
             SelectObject(dc, font);
             SetTextColor(dc, ink);
@@ -2345,24 +2389,24 @@ impl App {
             draw_down_arrow(dc, r.right - arrow - row_h * 2 / 5, (r.top + r.bottom) / 2, arrow, ink);
             SelectObject(dc, bold);
         }
+        SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
+        let head_y = panel.top + pad + row_h + row_h / 2;
+        text(panel.left + pad, head_y + ty, "Joystick");
         SetTextColor(dc, rgb(0x90, 0xA0, 0xC0));
-        let head_y = panel.top + pad + row_h;
         centred(&RECT { top: head_y, bottom: head_y + row_h, ..cells[0][0] }, "Keyboard");
         centred(&RECT { top: head_y, bottom: head_y + row_h, ..cells[0][1] }, "Controller");
         let c = &self.cfg.controls;
         for (i, row) in cells.iter().enumerate() {
-            SelectObject(dc, bold);
-            SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
-            text(panel.left + pad, row[0].top + ty, controls::ACTIONS[i]);
             SelectObject(dc, font);
+            SetTextColor(dc, rgb(0xE0, 0xE8, 0xF8));
+            text(panel.left + pad, row[0].top + ty, controls::ACTIONS[i]);
             for (col, r) in row.iter().enumerate() {
                 let key = col == 0;
                 let waiting = menu.waiting == Some(Wait::Joy(i, key));
                 // (The second player has no keys.)
                 let none = key && player == 1;
                 let button = c.buttons_of(player)[i];
-                let input = if key { controls::Input::Key(c.keys[i]) } else { controls::Input::pad(player, button) };
-                let pressed = menu.pressing(input) && !none;
+                let pressed = if key { !none && menu.pressing(controls::Input::Key(c.keys[i])) } else { menu.buttons_held(player) & button != 0 };
                 let brush = if none {
                     none_bg
                 } else if waiting {
@@ -2391,10 +2435,17 @@ impl App {
         // nothing, and over that, each in its own half, green (top left) a controller
         // button and light blue (bottom right) another PC key given to it.
         SelectObject(dc, bold);
-        SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
+        // (Player 2 has a joystick only: all of it dimmed.)
+        SetTextColor(dc, if player == 1 { rgb(0x60, 0x70, 0x90) } else { rgb(0xFF, 0xFF, 0xFF) });
         text(panel.left + pad, lay.kb_head, "Amiga keyboard");
         SelectObject(dc, small);
         for (k, r) in crate::amiga_keys::KEYS.iter().zip(&lay.keys) {
+            if player == 1 {
+                FillRect(dc, r, none_bg);
+                SetTextColor(dc, rgb(0x50, 0x5C, 0x7A));
+                centred(r, k.label);
+                continue;
+            }
             let waiting = menu.waiting == Some(Wait::Amiga(k.code));
             let inputs = c.inputs(k.code);
             // Being pressed by one of its inputs: lit up.
@@ -2404,7 +2455,7 @@ impl App {
             } else if pressed {
                 FillRect(dc, r, pressed_bg);
             } else {
-                let by = c.typed_by(k.code, player);
+                let by = c.typed_by(k.code);
                 let base = if by.own_key { rgb(0x2C, 0x50, 0x90) } else { rgb(0x1C, 0x24, 0x3A) };
                 let top_left = if by.button { rgb(0x2F, 0x86, 0x56) } else { base };
                 let bottom_right = if by.new_key { rgb(0x50, 0x88, 0xDC) } else { base };
@@ -2438,7 +2489,6 @@ impl App {
         let describe = |i: &controls::Input| match i {
             controls::Input::Key(k) => format!("{} key", Self::key_text(*k)),
             controls::Input::Button(b) => format!("controller {}", controls::button_name(*b)),
-            controls::Input::Button2(b) => format!("player 2's {}", controls::button_name(*b)),
         };
         let info = match shown {
             Some((a, waiting)) => {
@@ -2462,7 +2512,11 @@ impl App {
             }
             None => {
                 SetTextColor(dc, rgb(0x90, 0xA0, 0xC0));
-                "Click a box or Amiga key, then press a key or button. Green: controller; light blue: new PC key.".to_string()
+                if player == 1 {
+                    "Click a box, then press a button on player 2's controller.".to_string()
+                } else {
+                    "Click a box or Amiga key, then press a key or button. Green: controller; light blue: new PC key.".to_string()
+                }
             }
         };
         text(panel.left + pad, lay.info, &info);
@@ -2524,7 +2578,8 @@ impl App {
         if inside(lay.player) {
             return if two { Hover::ControlsCell(8, true) } else { Hover::None };
         }
-        if let Some(i) = lay.keys.iter().position(|&r| inside(r)) {
+        // (Player 2 has a joystick only.)
+        if let Some(i) = lay.keys.iter().position(|&r| inside(r)).filter(|_| player == 0) {
             return Hover::AmigaKey(crate::amiga_keys::KEYS[i].code);
         }
         for (i, row) in cells.iter().enumerate() {
@@ -2549,6 +2604,9 @@ impl App {
         if inside(self.controls_button()) {
             return Hover::Controls;
         }
+        if inside(self.profiles_button()) {
+            return Hover::Profiles;
+        }
         Hover::None
     }
 
@@ -2570,6 +2628,7 @@ impl App {
             }
             Hover::ControlsCell(7, _) | Hover::Controls => self.toggle_controls_menu(),
             Hover::ControlsCell(8, _) => self.player_menu(),
+            Hover::Profiles => self.profile_menu(),
             // The profile switcher: previous, name (to rename), next, new, delete.
             Hover::ControlsCell(n @ 9..=13, _) => {
                 let (p, len) = (self.cfg.profile, self.cfg.profiles.len());
@@ -2670,9 +2729,13 @@ impl App {
         let two = pads[1].is_some();
         if m.two != two {
             m.two = two;
-            if !two && m.player == 1 {
-                m.player = 0;
-                m.waiting = None;
+            if !two {
+                if m.player == 1 {
+                    m.player = 0;
+                    m.waiting = None;
+                }
+                // (Its list, if it's open, has nothing to choose any more.)
+                self.pick = self.pick.take().filter(|p| p.kind != pick::Kind::Player);
             }
             self.redraw = true;
         }
@@ -2690,7 +2753,7 @@ impl App {
             }
             Some(Wait::Amiga(a)) => {
                 m.waiting = None;
-                self.cfg.controls.bind(a, controls::Input::pad(player, b));
+                self.cfg.controls.bind(a, controls::Input::Button(b));
             }
             _ => return,
         }
@@ -2861,6 +2924,7 @@ impl App {
     }
 
     fn end_game(&mut self) {
+        self.pick = None;
         self.snap_menu = None;
         self.disk_menu = None;
         self.delete_confirm = None;
@@ -2909,6 +2973,13 @@ impl App {
     /// Returns false when the program should quit.
     fn handle(&mut self, e: Event) -> bool {
         let rows = self.rows();
+        // A drop-down list is laid out for the window as it was when it opened.
+        if self.pick.as_ref().is_some_and(|p| p.window != client_size(self.hwnd)) {
+            self.close_pick();
+        }
+        if matches!(e, Event::Key { down: false, .. }) {
+            self.pick_typed = false;
+        }
         match e {
             Event::Close => {
                 self.end_game();
@@ -2916,6 +2987,9 @@ impl App {
             }
             Event::Activate(on) => {
                 self.active = on;
+                if !on {
+                    self.close_pick();
+                }
                 // Keys let go of elsewhere never report it here.
                 if let Some(m) = self.controls_menu.as_mut() {
                     m.held_keys.clear();
@@ -2946,6 +3020,37 @@ impl App {
                     }
                 }
             }
+            // A drop-down list takes the mouse and the keyboard while it's open.
+            Event::Key { scancode, down: true, repeat } if self.pick.is_some() => {
+                let in_game = self.session.is_some() && self.controls_menu.is_none();
+                if self.pick_key(scancode, repeat) {
+                    // (The game doesn't hear of its being let go either.)
+                    if in_game && !self.swallow_up.contains(&scancode) {
+                        self.swallow_up.push(scancode);
+                    }
+                } else if self.session.as_mut().is_some_and(|s| s.key(scancode, true) == KeyAction::Exit) {
+                    self.end_game();
+                }
+            }
+            Event::Char(c) if self.pick.is_some() => {
+                let letters = self.pick.as_ref().filter(|p| p.kind == pick::Kind::Shelf);
+                if let Some(i) = letters.and_then(|p| p.typed(c)) {
+                    self.picked(i);
+                    self.pick_typed = true;
+                }
+            }
+            Event::Char(_) if self.pick_typed => {}
+            Event::Click { x, y, .. } if self.pick.is_some() => {
+                let (item, over) = self.pick.as_ref().map_or((None, false), |p| (p.at(x, y), p.over_panel(x, y)));
+                if let Some(i) = item {
+                    self.picked(i);
+                } else if !over {
+                    self.close_pick();
+                }
+                // (A double click's second half isn't for what was behind it.)
+                self.swallow_double = self.pick.is_none() && self.session.is_none();
+            }
+            Event::Wheel { .. } | Event::HWheel(_) if self.pick.is_some() => {}
             // The Controls menu takes the keyboard while it's open.
             Event::Key { scancode, down, repeat } if self.controls_menu.is_some() => self.controls_menu_key(scancode, down, repeat),
             Event::Char(c) if self.controls_menu.is_some() => {
@@ -3087,6 +3192,7 @@ impl App {
                     if self.mouse_released {
                         self.set_mouse_state(false, false);
                     } else {
+                        self.pick = None;
                         self.snap_menu = None;
                         self.controls_menu = None;
                         self.disk_menu = None;
@@ -3134,7 +3240,14 @@ impl App {
                 }
                 None => {
                     self.mouse_pos = (x, y);
-                    if self.controls_menu.is_some() && (self.game_buttons_shown() || self.session.is_none()) {
+                    if let Some(p) = self.pick.as_mut() {
+                        // Nothing behind it lights.
+                        let at = p.at(x, y);
+                        if at.is_some() && at != p.sel {
+                            p.sel = at;
+                            self.redraw = true;
+                        }
+                    } else if self.controls_menu.is_some() && (self.game_buttons_shown() || self.session.is_none()) {
                         // Only the menu (and the button that closes it) respond.
                         let h = self.controls_menu_hover(x, y);
                         if h != self.hover || self.hover_heading.is_some() {
@@ -3165,6 +3278,8 @@ impl App {
                             Hover::Back
                         } else if inside(self.controls_button()) {
                             Hover::Controls
+                        } else if inside(self.profiles_button()) {
+                            Hover::Profiles
                         } else if inside(restart) {
                             Hover::Restart
                         } else if inside(save) {
@@ -3224,6 +3339,8 @@ impl App {
                             Hover::SearchClear
                         } else if inside(self.controls_button()) {
                             Hover::Controls
+                        } else if inside(self.profiles_button()) {
+                            Hover::Profiles
                         } else if let Some(h) = self.slot_delete_at(SlotPlace::List, x, y) {
                             h
                         } else if let Some(i) = self.launch_slot_rects.iter().position(|&r| inside(r)) {
@@ -3248,7 +3365,6 @@ impl App {
                     }
                 }
             },
-            Event::RightClick { x, y } => self.right_click(x, y),
             Event::MouseUp => {
                 if let Some(d) = self.dragging.take() {
                     unsafe { ReleaseCapture() };
@@ -3343,6 +3459,10 @@ impl App {
                     }
                     if inside(self.controls_button()) {
                         self.toggle_controls_menu();
+                        return true;
+                    }
+                    if inside(self.profiles_button()) {
+                        self.profile_menu();
                         return true;
                     }
                     if inside(restart) {
@@ -3482,6 +3602,10 @@ impl App {
                         self.toggle_controls_menu();
                         return true;
                     }
+                    if inside(self.profiles_button()) {
+                        self.profile_menu();
+                        return true;
+                    }
                     if inside(self.refresh_button) {
                         self.refresh_folders();
                         return true;
@@ -3559,7 +3683,7 @@ impl App {
                                     self.start_game();
                                 }
                             }
-                            Hit::Shelf(c) if self.over_heading_x(x) => self.shelf_menu(x, y, c),
+                            Hit::Shelf(c) if self.over_heading_x(x) => self.shelf_menu(x, self.line_at(y).unwrap_or(0), c),
                             Hit::Shelf(_) => {}
                             Hit::HBar(sh) => {
                                 let (tl, _, tlen, _) = self.hbar_track(0);
@@ -4008,6 +4132,7 @@ impl App {
             let controls = self.controls_button();
             FillRect(dc, &controls, if self.hover == Hover::Controls || self.controls_menu.is_some() { sel } else { button_bg });
             draw_joystick_icon(dc, &controls, white);
+            self.draw_profiles_button(dc);
             DeleteObject(red);
             DeleteObject(button_bg);
             SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
@@ -4575,6 +4700,7 @@ impl App {
                 }
             }
             self.draw_controls_menu(dc);
+            self.draw_pick(dc);
             BitBlt(wdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
             SelectObject(dc, old_font);
             SelectObject(dc, old_bmp);
@@ -4683,6 +4809,7 @@ impl App {
                 let controls = self.controls_button();
                 FillRect(dc, &controls, if self.hover == Hover::Controls || self.controls_menu.is_some() { lit } else { button_bg });
                 draw_joystick_icon(dc, &controls, white);
+                self.draw_profiles_button(dc);
                 draw_back_arrow(dc, &back, white);
                 draw_window_icon(dc, &window, self.cfg.windowed, white);
                 draw_cross(dc, &close, white);
@@ -4729,8 +4856,9 @@ impl App {
                     self.draw_disk_menu(dc, menu);
                 }
                 self.draw_controls_menu(dc);
+                self.draw_pick(dc);
             }
-            self.draw_toast(dc, w);
+            self.draw_toast(dc, w, h);
             if overlay {
                 BitBlt(wdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
             }
@@ -4756,6 +4884,80 @@ impl App {
         let old = SelectObject(dc, bmp);
         self.back = Some(BackBuffer { dc, bmp, old, w, h });
         dc
+    }
+
+    /// The drop-down list that's open, over everything else.
+    unsafe fn draw_pick(&self, dc: HDC) {
+        let Some(p) = &self.pick else { return };
+        let row_h = self.layout().0;
+        fill_colour(dc, &p.panel, rgb(0x30, 0x60, 0xB0));
+        fill_colour(dc, &RECT { left: p.panel.left + 2, top: p.panel.top + 2, right: p.panel.right - 2, bottom: p.panel.bottom - 2 }, rgb(0x18, 0x22, 0x40));
+        let face = wide("Segoe UI");
+        let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let old_font = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        let measure = |s: &str| {
+            let v: Vec<u16> = s.encode_utf16().collect();
+            let mut sz = SIZE::default();
+            GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
+            (sz.cx, sz.cy)
+        };
+        for (i, item) in p.items.iter().enumerate() {
+            let favourites = p.kind == pick::Kind::Shelf && item.label.len() > 1;
+            // The one in use is blue, the one the mouse or the arrow keys are on lighter.
+            let under = match (p.now == Some(i), p.sel == Some(i)) {
+                (true, true) => 0x3C_74D0,
+                (true, false) => 0x30_60B0,
+                (false, true) if favourites => 0x34_4E86,
+                (false, true) => 0x28_3C68,
+                (false, false) if favourites => 0x28_3C68,
+                (false, false) => 0x18_2240,
+            };
+            // (A little space between one and the next.)
+            let r = RECT { left: item.rect.left + 1, top: item.rect.top + 1, right: item.rect.right - 1, bottom: item.rect.bottom - 1 };
+            fill_colour(dc, &r, rgb((under >> 16) as u8, (under >> 8) as u8, under as u8));
+            SetTextColor(dc, if !item.enabled {
+                rgb(0x48, 0x54, 0x74)
+            } else if under == 0x18_2240 {
+                rgb(0xE0, 0xE8, 0xF8)
+            } else {
+                rgb(0xFF, 0xFF, 0xFF)
+            });
+            let (tw, th) = measure(&item.label);
+            let mid = (r.top + r.bottom) / 2;
+            let icon = row_h * 3 / 5;
+            let x = if favourites {
+                // Its star before it, the two in the middle.
+                let left = (r.left + r.right - tw - icon - row_h / 5) / 2;
+                blit_pixels(dc, left, mid - icon / 2, icon, &star_icon(icon, 0xFF_B040, 0xFF_B040, under));
+                left + icon + row_h / 5
+            } else if p.kind == pick::Kind::Shelf {
+                (r.left + r.right - tw) / 2
+            } else {
+                // Room for a tick beside the one in use.
+                if p.now == Some(i) {
+                    blit_pixels(dc, r.left + row_h / 4, mid - icon / 2, icon, &tick_icon(icon, 0xFF_FFFF, under));
+                }
+                r.left + row_h * 11 / 10
+            };
+            let label: Vec<u16> = item.label.encode_utf16().collect();
+            TextOutW(dc, x, mid - th / 2, label.as_ptr(), label.len() as i32);
+        }
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+    }
+
+    /// The arrow joined to the Controls button, for the profiles.
+    unsafe fn draw_profiles_button(&self, dc: HDC) {
+        let r = self.profiles_button();
+        let open = self.pick.as_ref().is_some_and(|p| p.kind == pick::Kind::Profile);
+        let lit = open || self.hover == Hover::Profiles;
+        fill_colour(dc, &r, if lit { rgb(0x30, 0x60, 0xB0) } else { rgb(0x28, 0x3C, 0x68) });
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        // A thin line between the two.
+        fill_colour(dc, &RECT { left: r.left, top: r.top + h / 6, right: r.left + 1, bottom: r.bottom - h / 6 }, rgb(0x50, 0x68, 0x98));
+        let size = w / 2;
+        draw_down_arrow(dc, r.left + (w - size) / 2, (r.top + r.bottom) / 2, size, rgb(0xFF, 0xFF, 0xFF));
     }
 
     /// The disk list over the game: a title with the game's folder name, then a row per
@@ -5040,8 +5242,9 @@ impl App {
         self.volume_track = RECT { left: tl, top, right: tl + track_w, bottom };
     }
 
-    /// The last snapshot message, at the top middle of the window for a moment.
-    unsafe fn draw_toast(&mut self, dc: HDC, w: i32) {
+    /// The last message, for a moment: in the middle, a third of the way down the window
+    /// (clear of the buttons along the top).
+    unsafe fn draw_toast(&mut self, dc: HDC, w: i32, h: i32) {
         if self.toast.as_ref().is_some_and(|t| now(self.qpc_freq) > t.1) {
             self.toast = None;
             self.clear_borders = true;
@@ -5059,7 +5262,8 @@ impl App {
         let mut sz = SIZE::default();
         GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
         let pad = row_h / 2;
-        let r = RECT { left: (w - sz.cx) / 2 - pad, top: row_h, right: (w + sz.cx) / 2 + pad, bottom: row_h + sz.cy + pad };
+        let top = h / 3 - (sz.cy + pad) / 2;
+        let r = RECT { left: (w - sz.cx) / 2 - pad, top, right: (w + sz.cx) / 2 + pad, bottom: top + sz.cy + pad };
         let bg = CreateSolidBrush(rgb(0x28, 0x3C, 0x68));
         FillRect(dc, &r, bg);
         SetBkMode(dc, TRANSPARENT);
@@ -5090,8 +5294,10 @@ impl App {
             let mut pad = held.map_or_else(session::Pad::default, |(b, x, y)| self.cfg.controls.pad(player, b, x, y));
             pad.connected = raw.is_some();
             s.set_pad(player, pad);
-            // Its buttons that type Amiga keys.
-            s.set_buttons(player, held.map_or(0, |r| r.0));
+            if player == 0 {
+                // Its buttons that type Amiga keys.
+                s.set_buttons(held.map_or(0, |r| r.0));
+            }
         }
         // Nothing to see or hear (start-up, loading, black pauses): run flat out, in
         // slices of about 15 ms so the window stays responsive, until the first frame
@@ -5223,6 +5429,8 @@ enum Hover {
     SlotDelete(SlotPlace, usize),
     /// The Controls button, and the rows of its menu (action, keyboard or controller).
     Controls,
+    /// The arrow beside it: the profiles.
+    Profiles,
     ControlsCell(usize, bool),
     /// An Amiga key on the Controls menu's keyboard.
     AmigaKey(u8),
@@ -5431,6 +5639,8 @@ pub fn run() {
         mouse_released: false,
         snap_menu: None,
         disk_menu: None,
+        pick: None,
+        pick_typed: false,
         swallow_up: Vec::new(),
         toast: None,
         cut_view: false,
