@@ -121,7 +121,8 @@ pub fn preserve(kept: &Path, old: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, old)
 }
 
-fn kept_name(hash: u64) -> String {
+/// The name a file is kept under (see `preserve`).
+pub fn kept_name(hash: u64) -> String {
     format!("{hash:016x}.kept")
 }
 

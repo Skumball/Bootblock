@@ -6,6 +6,7 @@ it where your files are, pick a game and play.
 
 - AGA A1200 (PAL), 68030, 2 MB chip + 8 MB fast RAM
 - Three speeds: 7 MHz (A500), 14 MHz (A1200) and Max
+- Leave any game and continue from where you were
 - Three snapshot slots per game; saves and high scores are kept
 - Floppy games load at turbo speed, with disks swapped for you
 - Keyboard, mouse and Xbox-style controllers, with remappable controls
@@ -35,6 +36,8 @@ For smooth scrolling, set your monitor to 50, 100, 150 or 200 Hz.
 - Type to search. Double-click a game or press Enter to play.
 - Point at a game and click its star to add it to **Favourites** at the top of the list.
 - Click a letter heading to jump to another letter.
+- **Load** starts a game afresh. Tick **Allow game continue** and each game also remembers
+  where you leave it: **Continue** goes on from there, and its red cross forgets it.
 - Below the list are the selected game's ReadMe, Manual and snapshots. Click a snapshot
   to carry on from it.
 - **Show WHDLoad options** opens WHDLoad's own options (trainers and so on) before a game.

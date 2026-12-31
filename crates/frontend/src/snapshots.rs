@@ -37,6 +37,11 @@ pub fn slot_path(dir: &Path, slot: usize) -> PathBuf {
     dir.join(format!("Slot{}.snap", slot + 1))
 }
 
+/// Where the player left the game, saved as they leave it: a slot file like the others.
+pub fn place_path(dir: &Path) -> PathBuf {
+    dir.join("Continue.snap")
+}
+
 /// The slot's header, or None for an empty (or unreadable) slot.
 pub fn read_info(path: &Path) -> Option<SlotInfo> {
     let mut f = std::fs::File::open(path).ok()?;
@@ -103,13 +108,50 @@ pub fn save(path: &Path, info: &SlotInfo, state: &[u8]) -> std::io::Result<()> {
 }
 
 /// Delete the snapshot in `slot` of the game whose snapshot folder is `dir`. With no
-/// snapshots left the whole folder goes (its kept files only served them).
+/// snapshots left (nor the place the player left) the whole folder goes (its kept files only
+/// served them).
 pub fn delete_slot(dir: &Path, slot: usize) -> std::io::Result<()> {
-    std::fs::remove_file(slot_path(dir, slot))?;
-    if (0..SLOTS).all(|i| !slot_path(dir, i).exists()) {
+    delete(dir, &slot_path(dir, slot))
+}
+
+/// Delete the place the player left, as `delete_slot`.
+pub fn delete_place(dir: &Path) -> std::io::Result<()> {
+    delete(dir, &place_path(dir))
+}
+
+fn delete(dir: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)?;
+    if (0..SLOTS).all(|i| !slot_path(dir, i).exists()) && !place_path(dir).exists() {
         std::fs::remove_dir_all(dir)?;
+    } else {
+        prune_kept(dir);
     }
     Ok(())
+}
+
+/// Delete the kept files in `dir` that none of its snapshots refer to any more (the place
+/// left is saved again and again, each time leaving some behind). If one can't be read,
+/// nothing goes.
+pub fn prune_kept(dir: &Path) {
+    let kept = dir.join(KEPT);
+    if !kept.is_dir() {
+        return;
+    }
+    let mut wanted = Vec::new();
+    for path in (0..SLOTS).map(|i| slot_path(dir, i)).chain([place_path(dir)]) {
+        if !path.exists() {
+            continue;
+        }
+        let Ok(state) = read_state(&path) else { return };
+        let Ok(files) = machine::Machine::snapshot_refs(&state).and_then(machine::snapref::decode) else { return };
+        wanted.extend(files.iter().filter(|f| f.used).map(|f| machine::snapref::kept_name(f.hash)));
+    }
+    for e in std::fs::read_dir(&kept).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".kept") && !wanted.contains(&name) {
+            std::fs::remove_file(e.path()).ok();
+        }
+    }
 }
 
 /// The machine state stored in a slot.
@@ -169,7 +211,15 @@ mod tests {
         }
         delete_slot(&dir, 0).unwrap();
         assert!(dir.is_dir() && !slot_path(&dir, 0).exists(), "slot 3 is left");
+        std::fs::write(place_path(&dir), b"x").unwrap();
         delete_slot(&dir, 2).unwrap();
+        assert!(place_path(&dir).exists(), "the place left stays");
+        std::fs::write(slot_path(&dir, 1), b"x").unwrap();
+        delete_place(&dir).unwrap();
+        assert!(!place_path(&dir).exists() && slot_path(&dir, 1).exists(), "the slots stay");
+        std::fs::write(place_path(&dir), b"x").unwrap();
+        delete_slot(&dir, 1).unwrap();
+        delete_place(&dir).unwrap();
         assert!(!dir.exists(), "no snapshots left: the folder goes, kept files and all");
         std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }

@@ -455,10 +455,18 @@ struct App {
     mouse_pos: (i32, i32),
     /// Where the WHDLoad options tick box was drawn (click target).
     checkbox: RECT,
+    /// The "Allow game continue" one.
+    continue_box: RECT,
     /// The speed buttons in the list's header.
     speed_buttons: [RECT; 3],
     /// The Load button under them: starts the selected game, as a double click does.
     load_button: RECT,
+    /// The Continue button, when the selected game was left somewhere.
+    continue_button: RECT,
+    /// The cross joined to its right, which deletes the place.
+    continue_cross: RECT,
+    /// When the running game was started.
+    started: f64,
     /// In a game with the mouse let go: the speed buttons, top left.
     game_speed_buttons: [RECT; 3],
     /// In a game with the mouse let go, beside them: Pause and Fast-forward.
@@ -486,6 +494,7 @@ struct App {
     volume_track: RECT,
     /// The selected game's snapshot slots, as the list shows them (its snapshot folder,
     /// what each slot holds); read again when the selection changes or a game ends.
+    /// (Its slots, then where it was left.)
     launch_slots: Option<(PathBuf, Vec<Option<SlotInfo>>)>,
     /// Where the list drew those slots (empty when it shows none).
     launch_slot_rects: Vec<RECT>,
@@ -644,52 +653,62 @@ impl DocPanel {
 enum SlotPlace {
     List,
     Menu,
+    /// Not a slot: the place the player left, by its Continue button.
+    Continue,
 }
 
-/// The red cross in the top right corner of a saved slot's picture (deletes it).
+/// The red cross in the top right corner of a saved slot's picture (deletes it), its border
+/// along the picture's: as big as the Continue button's.
 fn slot_cross(thumb: RECT, row_h: i32) -> RECT {
-    let s = (row_h * 2 / 3).min((thumb.bottom - thumb.top) / 3).max(8);
-    RECT { left: thumb.right - s - 2, top: thumb.top + 2, right: thumb.right - 2, bottom: thumb.top + 2 + s }
+    let s = row_h.min((thumb.bottom - thumb.top) * 2 / 5).max(8);
+    RECT { left: thumb.right - s, top: thumb.top, right: thumb.right, bottom: thumb.top + s }
 }
 
-/// The "Delete?" button over the middle of a slot's picture, after its cross is clicked.
+/// The "Delete?" button over a slot's picture, after its cross is clicked: across the
+/// lower third, clear of the cross, so that a double click there deletes nothing.
 fn slot_confirm(thumb: RECT, row_h: i32) -> RECT {
-    let w = (row_h * 7 / 2).min(thumb.right - thumb.left - 4);
-    let h = (row_h * 11 / 10).min(thumb.bottom - thumb.top - 4);
-    let (cx, cy) = ((thumb.left + thumb.right) / 2, (thumb.top + thumb.bottom) / 2);
-    RECT { left: cx - w / 2, top: cy - h / 2, right: cx - w / 2 + w, bottom: cy - h / 2 + h }
+    // (With room for its edge, inside the picture's border. In a small picture it's higher
+    // than a third, for its text.)
+    let highest = slot_cross(thumb, row_h).bottom + 2 + row_h / 8;
+    let edge = 2 + border_width(row_h);
+    let bottom = thumb.bottom - edge;
+    let h = ((thumb.bottom - thumb.top) / 3 - 4).max(row_h * 3 / 4).min(bottom - highest);
+    RECT { left: thumb.left + edge, top: bottom - h, right: thumb.right - edge, bottom }
 }
 
 /// A saved slot's cross, and the "Delete?" button if it was clicked; the cross or the
 /// button's text black under the mouse (`hover`: none, cross, button).
 unsafe fn draw_slot_delete(dc: HDC, thumb: RECT, row_h: i32, confirm: bool, hover: u8) {
-    let red = CreateSolidBrush(rgb(0xC0, 0x30, 0x30));
-    let white = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
-    let black = CreateSolidBrush(rgb(0, 0, 0));
-    let x = slot_cross(thumb, row_h);
-    FillRect(dc, &x, red);
-    // draw_cross is made for a full-size button: twice the box keeps it in proportion.
-    let big = RECT { left: x.left - (x.right - x.left) / 2, top: x.top - (x.bottom - x.top) / 2, right: x.right + (x.right - x.left) / 2, bottom: x.bottom + (x.bottom - x.top) / 2 };
-    draw_cross(dc, &big, if hover == 1 { black } else { white });
+    draw_red_cross(dc, &slot_cross(thumb, row_h), row_h, hover == 1);
     if confirm {
-        let b = slot_confirm(thumb, row_h);
-        FillRect(dc, &RECT { left: b.left - 2, top: b.top - 2, right: b.right + 2, bottom: b.bottom + 2 }, white);
-        FillRect(dc, &b, red);
-        let face = wide("Segoe UI");
-        let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-        let old = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, if hover == 2 { rgb(0, 0, 0) } else { rgb(0xFF, 0xFF, 0xFF) });
-        let v: Vec<u16> = "Delete?".encode_utf16().collect();
-        let mut sz = SIZE::default();
-        GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
-        TextOutW(dc, b.left + (b.right - b.left - sz.cx) / 2, b.top + (b.bottom - b.top - sz.cy) / 2, v.as_ptr(), v.len() as i32);
-        SelectObject(dc, old);
-        DeleteObject(font);
+        draw_confirm(dc, slot_confirm(thumb, row_h), row_h, hover == 2);
     }
-    DeleteObject(red);
-    DeleteObject(white);
-    DeleteObject(black);
+}
+
+/// The button that deletes a snapshot: a cross in a red `r`, black if `lit`, else white.
+unsafe fn draw_red_cross(dc: HDC, r: &RECT, row_h: i32, lit: bool) {
+    fill_colour(dc, r, rgb(0xC0, 0x30, 0x30));
+    let ink = CreateSolidBrush(if lit { rgb(0, 0, 0) } else { rgb(0xFF, 0xFF, 0xFF) });
+    draw_cross(dc, r, ink);
+    DeleteObject(ink);
+    draw_border(dc, r, row_h, BORDER);
+}
+
+/// A "Delete?" button in `b`, a white edge around it, its text black if `lit`.
+unsafe fn draw_confirm(dc: HDC, b: RECT, row_h: i32, lit: bool) {
+    fill_colour(dc, &RECT { left: b.left - 2, top: b.top - 2, right: b.right + 2, bottom: b.bottom + 2 }, rgb(0xFF, 0xFF, 0xFF));
+    fill_colour(dc, &b, rgb(0xC0, 0x30, 0x30));
+    let face = wide("Segoe UI");
+    let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, if lit { rgb(0, 0, 0) } else { rgb(0xFF, 0xFF, 0xFF) });
+    let v: Vec<u16> = "Delete?".encode_utf16().collect();
+    let mut sz = SIZE::default();
+    GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
+    TextOutW(dc, b.left + (b.right - b.left - sz.cx) / 2, b.top + (b.bottom - b.top - sz.cy) / 2, v.as_ptr(), v.len() as i32);
+    SelectObject(dc, old);
+    DeleteObject(font);
 }
 
 /// The list of a floppy game's disks, to put one in the drive.
@@ -1394,6 +1413,18 @@ unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, li
     buttons
 }
 
+/// The row under the header holds the speeds, two tick boxes (`boxes` wide together) and
+/// the search box: the gap between them and the search box's width, for `room` in all.
+/// Where that's short the gaps close up first, then the search box, then the speed
+/// buttons (by themselves: see `draw_speed_row`).
+fn options_row(room: i32, row_h: i32, boxes: i32) -> (i32, i32) {
+    // The speeds with their label, all of them; and the search box's widest and narrowest.
+    let speeds = row_h * 45 / 4;
+    let (wide, narrow) = (row_h * 9, row_h * 5);
+    let gap = ((room - speeds - boxes - wide) / 3).clamp(row_h * 3 / 5, row_h * 3 / 2);
+    (gap, (room - speeds - boxes - 3 * gap).clamp(narrow, wide))
+}
+
 /// The speeds to choose from, slowest first.
 const SPEEDS: [Speed; 3] = [Speed::Fixed7, Speed::Fixed, Speed::Max];
 
@@ -1748,6 +1779,7 @@ impl App {
         let thumb = |i: usize| match place {
             SlotPlace::List => self.launch_slot_boxes().map(|b| b[i]),
             SlotPlace::Menu => Some(self.menu_thumb(i)),
+            SlotPlace::Continue => None,
         };
         if let Some((p, i)) = self.delete_confirm.filter(|d| d.0 == place) {
             if thumb(i).is_some_and(|t| inside(slot_confirm(t, row_h))) {
@@ -1757,6 +1789,7 @@ impl App {
         let saved = |i: usize| match place {
             SlotPlace::List => !self.launch_slot_rects.is_empty() && self.launch_slots.as_ref().is_some_and(|(_, s)| s.get(i).is_some_and(Option::is_some)),
             SlotPlace::Menu => self.snap_menu.as_ref().is_some_and(|m| m.slots[i].is_some()),
+            SlotPlace::Continue => false,
         };
         (0..SLOTS).find(|&i| saved(i) && thumb(i).is_some_and(|t| inside(slot_cross(t, row_h)))).map(|i| Hover::SlotCross(place, i))
     }
@@ -1781,6 +1814,15 @@ impl App {
         }
         self.redraw = true;
         msg
+    }
+
+    /// Forget where the selected game was left (as `delete_snapshot`).
+    fn delete_place(&mut self) {
+        let Some(game) = self.launcher.current() else { return };
+        let dir = snapshots::game_dir(&self.exe_dir, game);
+        let failed = snapshots::delete_place(&dir).err();
+        self.launcher.status = failed.map(|e| format!("Could not delete where you were: {e}")).unwrap_or_default();
+        self.launch_slots = None;
     }
 
     /// The snapshot menu, left of the snapshot buttons: (panel, slot rows, thumbnail box
@@ -2853,6 +2895,7 @@ impl App {
                 s.set_speed(self.cfg.speed);
                 s.controls = self.cfg.controls.clone();
                 self.session = Some(s);
+                self.started = now(self.qpc_freq);
                 self.play = Play::Normal;
                 self.fast_tail.clear();
                 self.xinput.players.settle();
@@ -2933,6 +2976,37 @@ impl App {
         self.show_toast(msg);
     }
 
+    /// The player leaves the running game: remember where, then end it.
+    fn leave_game(&mut self) {
+        let failed = self.keep_place().err();
+        self.end_game();
+        if let Some(e) = failed {
+            self.launcher.status = e;
+        }
+    }
+
+    /// Save where the running game is, for its Continue button (if that's allowed).
+    fn keep_place(&mut self) -> Result<(), String> {
+        /// A game started afresh takes the place of an earlier one left only after this many
+        /// seconds: a look at its intro doesn't lose it.
+        const SETTLED: f64 = 60.0;
+        if !self.cfg.allow_continue {
+            return Ok(());
+        }
+        let played = now(self.qpc_freq) - self.started;
+        let warp = self.warp;
+        let Some(s) = self.session.as_mut() else { return Ok(()) };
+        let path = snapshots::place_path(&snapshots::game_dir(&self.exe_dir, &s.game));
+        // (Warping, it is still starting: nothing has been seen of it.)
+        if !s.restored && played < SETTLED && (warp || path.exists()) {
+            return Ok(());
+        }
+        let (tw, th, thumb) = snapshots::thumbnail(s.framebuffer(), machine::SCREEN_W, self.view.current, 480, 360);
+        let info = SlotInfo { when: local_time_label(), thumb_w: tw, thumb_h: th, thumb };
+        let state = s.snapshot();
+        snapshots::save(&path, &info, &state).map_err(|e| format!("{}: could not save your place: {e}", s.game.title()))
+    }
+
     fn end_game(&mut self) {
         self.pick = None;
         self.snap_menu = None;
@@ -2953,7 +3027,9 @@ impl App {
         // Keep what is overwritten for this game's snapshots, if it has any.
         let snaps = snapshots::game_dir(&self.exe_dir, &s.game);
         let kept = snaps.is_dir().then(|| snaps.join(snapshots::KEPT));
-        match s.write_back(kept.as_deref()) {
+        let written = s.write_back(kept.as_deref());
+        snapshots::prune_kept(&snaps);
+        match written {
             Ok(files) if files.is_empty() => String::new(),
             Ok(files) => format!("{}: saved {} changed file(s)", s.game.title(), files.len()),
             Err(e) => format!("{}: could not save changes: {e}", s.game.title()),
@@ -2992,7 +3068,7 @@ impl App {
         }
         match e {
             Event::Close => {
-                self.end_game();
+                self.leave_game();
                 return false;
             }
             Event::Activate(on) => {
@@ -3039,7 +3115,7 @@ impl App {
                         self.swallow_up.push(scancode);
                     }
                 } else if self.session.as_mut().is_some_and(|s| s.key(scancode, true) == KeyAction::Exit) {
-                    self.end_game();
+                    self.leave_game();
                 }
             }
             Event::Char(c) if self.pick.is_some() => {
@@ -3134,7 +3210,7 @@ impl App {
                     }
                 } else if let Some(s) = self.session.as_mut() {
                     if s.key(scancode, true) == KeyAction::Exit {
-                        self.end_game();
+                        self.leave_game();
                     }
                 }
             }
@@ -3143,7 +3219,7 @@ impl App {
                 if let Some(s) = self.session.as_mut() {
                     if !repeat {
                         match s.key(scancode, down) {
-                            KeyAction::Exit => self.end_game(),
+                            KeyAction::Exit => self.leave_game(),
                             KeyAction::DiskMenu => {
                                 self.swallow_up.push(scancode);
                                 self.open_disk_menu();
@@ -3357,10 +3433,20 @@ impl App {
                             Hover::LaunchSlot(i)
                         } else if inside(self.checkbox) {
                             Hover::Checkbox
+                        } else if inside(self.continue_box) {
+                            Hover::ContinueBox
                         } else if let Some(s) = speed_at(&self.speed_buttons, x, y) {
                             Hover::Speed(s)
                         } else if inside(self.load_button) {
                             Hover::LoadGame
+                        } else if inside(self.continue_button) {
+                            if self.delete_confirm.is_some_and(|d| d.0 == SlotPlace::Continue) {
+                                Hover::SlotDelete(SlotPlace::Continue, 0)
+                            } else {
+                                Hover::Continue
+                            }
+                        } else if inside(self.continue_cross) {
+                            Hover::SlotCross(SlotPlace::Continue, 0)
                         } else if self.over_volume(x, y) {
                             Hover::Volume
                         } else {
@@ -3526,7 +3612,7 @@ impl App {
                     if inside(back) {
                         // As F12: back to the list.
                         self.hover = Hover::None;
-                        self.end_game();
+                        self.leave_game();
                         self.redraw = true;
                     }
                 } else if self.session.is_none() {
@@ -3534,7 +3620,16 @@ impl App {
                     let cb = self.checkbox;
                     let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
                     // A slot's "Delete?" button: deletes; any other click just closes it.
-                    if let Some((SlotPlace::List, i)) = self.delete_confirm.take() {
+                    let confirm = self.delete_confirm.take();
+                    if let Some((SlotPlace::Continue, _)) = confirm {
+                        if inside(self.continue_button) {
+                            self.delete_place();
+                        }
+                        self.hover = Hover::None;
+                        self.redraw = true;
+                        return true;
+                    }
+                    if let Some((SlotPlace::List, i)) = confirm {
                         if let (Some(b), Some(g)) = (self.launch_slot_boxes(), self.launcher.current().cloned()) {
                             if inside(slot_confirm(b[i], row_h)) {
                                 self.launcher.status = self.delete_snapshot(&g, i).unwrap_or_default();
@@ -3663,8 +3758,18 @@ impl App {
                         self.cfg.whdload_options = !self.cfg.whdload_options;
                         self.cfg.save(&self.exe_dir).ok();
                         self.redraw = true;
+                    } else if inside(self.continue_box) {
+                        self.cfg.allow_continue = !self.cfg.allow_continue;
+                        self.cfg.save(&self.exe_dir).ok();
+                        self.redraw = true;
                     } else if let Some(s) = speed_at(&self.speed_buttons, x, y) {
                         self.choose_speed(s);
+                    } else if inside(self.continue_button) {
+                        self.hover = Hover::None;
+                        self.continue_game();
+                    } else if inside(self.continue_cross) {
+                        self.delete_confirm = Some((SlotPlace::Continue, 0));
+                        self.redraw = true;
                     } else if inside(self.load_button) {
                         // As a double click on the game: its programs offered first if
                         // its folder has more than one.
@@ -4193,38 +4298,45 @@ impl App {
                 GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
                 sz.cx
             };
-            // WHDLoad options tick box.
-            let bs = row_h / 2;
+            // The speed, for every game; then the tick boxes; and the search box at the right.
             let cy = row_h * HEADER_ROW / 8;
-            let by = cy + (row_h - bs) / 2;
-            FillRect(dc, &RECT { left: margin, top: by, right: margin + bs, bottom: by + bs }, white);
-            let inset = (bs / 8).max(2);
-            let cb_lit = self.hover == Hover::Checkbox;
-            FillRect(dc, &RECT { left: margin + inset, top: by + inset, right: margin + bs - inset, bottom: by + bs - inset }, if cb_lit { heading_bg } else { bg });
-            if self.cfg.whdload_options {
-                let i2 = inset * 2;
-                FillRect(dc, &RECT { left: margin + i2, top: by + i2, right: margin + bs - i2, bottom: by + bs - i2 }, accent);
-            }
-            SetTextColor(dc, if cb_lit { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0xC0, 0xC8, 0xE0) });
-            let tw = text(margin + bs + row_h / 3, cy + row_h / 8, "Show WHDLoad options");
-            self.checkbox = RECT { left: margin - 4, top: cy, right: margin + bs + row_h / 3 + tw, bottom: cy + row_h };
-            // The speed, for every game, beside it.
+            const WHDLOAD_OPTIONS: &str = "Show WHDLoad options";
+            const ALLOW_CONTINUE: &str = "Allow game continue";
+            let bs = row_h / 2;
+            let box_w = |label: &str| bs + row_h / 3 + width_of(label);
+            let boxes = [box_w(WHDLOAD_OPTIONS), box_w(ALLOW_CONTINUE)];
+            let (gap, search_w) = options_row(w - 2 * margin, row_h, boxes[0] + boxes[1]);
             {
                 let lit = match self.hover {
                     Hover::Speed(s) => Some(s),
                     _ => None,
                 };
-                // (The search box is nine rows' height wide: see below.)
-                let right = w - margin - row_h * 9 - row_h / 2;
-                let place = SpeedRow::Header { left: self.checkbox.right + row_h * 3 / 2, top: cy, right };
+                let right = w - margin - search_w - 3 * gap - boxes[0] - boxes[1];
+                let place = SpeedRow::Header { left: margin, top: cy, right };
                 self.speed_buttons = draw_speed_row(dc, place, row_h, self.cfg.speed, lit);
                 SelectObject(dc, font);
             }
+            let tick_box = |x: i32, label: &str, on: bool, lit: bool| {
+                let by = cy + (row_h - bs) / 2;
+                FillRect(dc, &RECT { left: x, top: by, right: x + bs, bottom: by + bs }, white);
+                let inset = (bs / 8).max(2);
+                FillRect(dc, &RECT { left: x + inset, top: by + inset, right: x + bs - inset, bottom: by + bs - inset }, if lit { heading_bg } else { bg });
+                if on {
+                    let i2 = inset * 2;
+                    FillRect(dc, &RECT { left: x + i2, top: by + i2, right: x + bs - i2, bottom: by + bs - i2 }, accent);
+                }
+                SetTextColor(dc, if lit { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0xC0, 0xC8, 0xE0) });
+                let tw = text(x + bs + row_h / 3, cy + row_h / 8, label);
+                RECT { left: x - 4, top: cy, right: x + bs + row_h / 3 + tw, bottom: cy + row_h }
+            };
+            let x = self.speed_buttons[2].right + border_width(row_h) + gap;
+            self.checkbox = tick_box(x, WHDLOAD_OPTIONS, self.cfg.whdload_options, self.hover == Hover::Checkbox);
+            self.continue_box = tick_box(x + boxes[0] + gap, ALLOW_CONTINUE, self.cfg.allow_continue, self.hover == Hover::ContinueBox);
 
             // The search box, right-aligned on the same row: a magnifying glass, then what's
             // been typed (with a caret) or a hint that typing searches; a cross clears it.
             {
-                let bw = row_h * 9;
+                let bw = search_w;
                 let r = RECT { left: w - margin - bw, top: cy, right: w - margin, bottom: cy + row_h };
                 let searching = self.launcher.searching();
                 fill_colour(dc, &r, rgb(0x18, 0x22, 0x40));
@@ -4504,8 +4616,11 @@ impl App {
                 SetTextColor(dc, rgb(0x90, 0xA0, 0xC0));
                 text(margin, top, &fit(&format!("No games match \u{201C}{}\u{201D}", self.launcher.query)));
             }
-            // Under the selected game's title: Load, with any message after it on its row.
+            // Under the selected game's title: Load, and Continue if it was left somewhere, with
+            // any message after them on their row.
             self.load_button = RECT::default();
+            self.continue_button = RECT::default();
+            self.continue_cross = RECT::default();
             let (mut status_x, mut status_y) = (margin, status_y);
             if self.launcher.current().is_some() {
                 let lw = row_h * 4;
@@ -4519,9 +4634,49 @@ impl App {
                 let lv: Vec<u16> = label.encode_utf16().collect();
                 let mut sz = SIZE::default();
                 GetTextExtentPoint32W(dc, lv.as_ptr(), lv.len() as i32, &mut sz);
-                text(r.left + (lw - sz.cx) / 2, r.top + row_h / 8, label);
+                // (A play mark, then the word.)
+                let (mark, half, gap) = (row_h * 2 / 5, row_h / 4, row_h / 4);
+                let (x, mid) = (r.left + (lw - mark - gap - sz.cx) / 2, (r.top + r.bottom) / 2);
+                for dy in -half..=half {
+                    let len = mark * (half - dy.abs()) / half.max(1);
+                    fill_colour(dc, &RECT { left: x, top: mid + dy, right: x + len, bottom: mid + dy + 1 }, rgb(0xFF, 0xFF, 0xFF));
+                }
+                text(x + mark + gap, r.top + row_h / 8, label);
                 (status_x, status_y) = (r.right + row_h / 2, speed_top);
                 self.load_button = r;
+                self.read_launch_slots();
+                if self.place_left().is_some() {
+                    let label: Vec<u16> = "Continue".encode_utf16().collect();
+                    GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32, &mut sz);
+                    // (The in-game Load snapshot button's picture, then the word. It fills the
+                    // middle five eighths of its square, and is a sixteenth above its middle.)
+                    let icon = row_h * 9 / 10;
+                    let mark = icon * 5 / 8;
+                    let cw = sz.cx + mark + gap + row_h;
+                    let r = RECT { left: r.right + row_h / 4, right: r.right + row_h / 4 + cw, ..r };
+                    fill_colour(dc, &r, if self.hover == Hover::Continue { rgb(0x30, 0x60, 0xB0) } else { rgb(0x28, 0x3C, 0x68) });
+                    draw_border(dc, &r, row_h, BORDER);
+                    let x = r.left + row_h / 2;
+                    let (il, it) = (x - icon * 3 / 16, (r.top + r.bottom - icon) / 2 + icon / 16);
+                    let ink = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
+                    draw_snap_icon(dc, &RECT { left: il, top: it, right: il + icon, bottom: it + icon }, false, ink);
+                    DeleteObject(ink);
+                    text(x + mark + gap, r.top + row_h / 8, "Continue");
+                    // Joined to it, a cross to delete the place; its left line is the
+                    // button's right one.
+                    let cross = RECT { left: r.right, right: r.right + row_h, ..r };
+                    let asked = self.delete_confirm.is_some_and(|d| d.0 == SlotPlace::Continue);
+                    let whole = RECT { left: cross.left - border_width(row_h), ..cross };
+                    draw_red_cross(dc, &whole, row_h, self.slot_delete_hover(SlotPlace::Continue, 0) == 1);
+                    if asked {
+                        // (In the button's place, inside its white edge.)
+                        let b = RECT { left: r.left + 2, top: r.top + 2, right: r.right - 2, bottom: r.bottom - 2 };
+                        draw_confirm(dc, b, row_h, self.slot_delete_hover(SlotPlace::Continue, 0) == 2);
+                    }
+                    status_x = cross.right + row_h / 2;
+                    self.continue_button = r;
+                    self.continue_cross = cross;
+                }
             }
             if !self.launcher.status.is_empty() {
                 SetTextColor(dc, rgb(0xFF, 0xD0, 0x60));
@@ -4534,6 +4689,12 @@ impl App {
                 SelectObject(dc, font);
             }
             self.draw_doc_panel(dc, margin);
+            // (Over its cross too: what would go.)
+            let over = matches!(self.hover, Hover::Continue | Hover::SlotCross(SlotPlace::Continue, _) | Hover::SlotDelete(SlotPlace::Continue, _));
+            if over && !self.paths_open {
+                self.draw_place(dc);
+                SelectObject(dc, font);
+            }
             if self.paths_open {
                 // The Paths menu, open: a panel over the list with the folder buttons, each
                 // followed by the folder and what was found in it, and a bin to clear it.
@@ -5102,18 +5263,71 @@ impl App {
         }))
     }
 
-    /// The selected game's snapshot slots in `boxes` (read again when the selection
-    /// changes), remembering where each can be clicked.
-    unsafe fn draw_launch_slots(&mut self, dc: HDC, boxes: [RECT; SLOTS], row_h: i32) {
+    /// Look at the selected game's snapshot slots, and where it was left, again if the
+    /// selection has changed.
+    fn read_launch_slots(&mut self) {
         let Some(game) = self.launcher.current() else { return };
         let dir = snapshots::game_dir(&self.exe_dir, game);
         if self.launch_slots.as_ref().is_none_or(|(d, _)| *d != dir) {
-            let slots = (0..SLOTS).map(|i| snapshots::read_info(&snapshots::slot_path(&dir, i))).collect();
+            let paths = (0..SLOTS).map(|i| snapshots::slot_path(&dir, i)).chain([snapshots::place_path(&dir)]);
+            let slots = paths.map(|p| snapshots::read_info(&p)).collect();
             self.launch_slots = Some((dir, slots));
-            if self.delete_confirm.is_some_and(|d| d.0 == SlotPlace::List) {
+            if self.delete_confirm.is_some_and(|d| d.0 != SlotPlace::Menu) {
                 self.delete_confirm = None; // another game's slots
             }
         }
+    }
+
+    /// Where the selected game was left, if it was (see `read_launch_slots`) and going on from
+    /// there is allowed.
+    fn place_left(&self) -> Option<&SlotInfo> {
+        self.launch_slots.as_ref().filter(|_| self.cfg.allow_continue)?.1.get(SLOTS)?.as_ref()
+    }
+
+    /// The picture of where the selected game was left, and when: over the list, with a
+    /// point down to the Continue button, as the ReadMe's panel.
+    unsafe fn draw_place(&self, dc: HDC) {
+        let Some(info) = self.place_left().filter(|i| i.thumb_w > 0 && i.thumb_h > 0) else { return };
+        let (row_h, list_top, rows) = self.layout();
+        let button = self.continue_button;
+        let (pad, caption) = (row_h * 3 / 10, row_h);
+        let bottom = list_top + rows as i32 * row_h;
+        let ph = (row_h * 7).min(bottom - list_top - pad - caption);
+        if ph < row_h * 2 {
+            return;
+        }
+        let pw = ph * info.thumb_w as i32 / info.thumb_h as i32;
+        let cx = (button.left + button.right) / 2;
+        let left = (cx - pw / 2 - pad).max(row_h / 4);
+        let panel = RECT { left, top: bottom - caption - ph - pad, right: left + pw + 2 * pad, bottom };
+        fill_colour(dc, &panel, rgb(0x18, 0x22, 0x40));
+        draw_border(dc, &panel, row_h, BORDER);
+        for i in 0..row_h / 4 {
+            let half = row_h / 4 - i;
+            fill_colour(dc, &RECT { left: cx - half, top: bottom + i, right: cx + half, bottom: bottom + i + 1 }, BORDER);
+        }
+        let empty = CreateSolidBrush(rgb(0x0C, 0x10, 0x1C));
+        draw_thumb(dc, Some(info), RECT { left: left + pad, top: panel.top + pad, right: left + pad + pw, bottom: panel.top + pad + ph }, empty);
+        DeleteObject(empty);
+        let face = wide("Segoe UI");
+        let small = CreateFontW(row_h * 5 / 8, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let old_font = SelectObject(dc, small);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, rgb(0xC0, 0xC8, 0xE0));
+        let v: Vec<u16> = info.when.encode_utf16().collect();
+        let mut sz = SIZE::default();
+        GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
+        TextOutW(dc, (panel.left + panel.right - sz.cx) / 2, bottom - (caption + sz.cy) / 2, v.as_ptr(), v.len() as i32);
+        SelectObject(dc, old_font);
+        DeleteObject(small);
+    }
+
+    /// The selected game's snapshot slots in `boxes`, remembering where each can be clicked.
+    unsafe fn draw_launch_slots(&mut self, dc: HDC, boxes: [RECT; SLOTS], row_h: i32) {
+        if self.launcher.current().is_none() {
+            return;
+        }
+        self.read_launch_slots();
         let h = client_size(self.hwnd).1;
         let pad = row_h / 4;
         let line = row_h * 3 / 4;
@@ -5162,34 +5376,51 @@ impl App {
     /// Start the selected game straight from its snapshot in slot `i` (0-based).
     fn start_from_slot(&mut self, i: usize) {
         let Some(game) = self.launcher.current().cloned() else { return };
+        let path = snapshots::slot_path(&snapshots::game_dir(&self.exe_dir, &game), i);
+        match self.start_from(game, &path) {
+            Ok(true) => self.show_toast(format!("Loaded slot {}", i + 1)),
+            Ok(false) => {}
+            Err(e) => self.launcher.status = format!("Could not load slot {}: {e}", i + 1),
+        }
+    }
+
+    /// Go on with the selected game from where it was left.
+    fn continue_game(&mut self) {
+        let Some(game) = self.launcher.current().cloned() else { return };
+        let path = snapshots::place_path(&snapshots::game_dir(&self.exe_dir, &game));
+        if let Err(e) = self.start_from(game, &path) {
+            self.launcher.status = format!("Could not continue: {e}");
+        }
+    }
+
+    /// Start `game` straight from the snapshot in `path`: whether it did (an empty slot
+    /// starts nothing, and what else is missing is said), or why the snapshot won't load.
+    fn start_from(&mut self, game: machine::whdload::Game, path: &Path) -> Result<bool, String> {
         let dir = snapshots::game_dir(&self.exe_dir, &game);
-        let data = match snapshots::read_state(&snapshots::slot_path(&dir, i)) {
-            Ok(d) => d,
-            Err(_) => return, // an empty slot: nothing to load
-        };
+        let Ok(data) = snapshots::read_state(path) else { return Ok(false) };
         if self.roms.is_none() {
             self.start_game(); // says what is missing
-            return;
+            return Ok(false);
         }
         // The snapshot holds the whole machine, so WHDLoad's options window (and which of
         // several programs) don't matter: it all comes back as it was saved.
         let options = std::mem::replace(&mut self.cfg.whdload_options, false);
         self.begin_session(game);
         self.cfg.whdload_options = options;
-        let Some(s) = self.session.as_mut() else { return };
+        let Some(s) = self.session.as_mut() else { return Ok(false) };
         match s.restore(&data, &dir.join(snapshots::KEPT)) {
             Ok(()) => {
                 self.warp = false;
                 self.cut_view = true;
-                self.show_toast(format!("Loaded slot {}", i + 1));
+                Ok(true)
             }
             Err(e) => {
                 // Back to the list, which says why.
                 self.session = None;
                 self.audio = None;
                 self.set_capture(false);
-                self.launcher.status = format!("Could not load slot {}: {e}", i + 1);
                 self.redraw = true;
+                Err(e)
             }
         }
     }
@@ -5467,8 +5698,12 @@ enum Hover {
     Paths,
     /// The "Show WHDLoad options" tick box.
     Checkbox,
+    /// The "Allow game continue" one.
+    ContinueBox,
     /// The Load button under the selected game's title.
     LoadGame,
+    /// The Continue button beside it.
+    Continue,
     /// A speed's button.
     Speed(Speed),
     /// The volume slider.
@@ -5621,9 +5856,13 @@ pub fn run() {
         cfg,
         exe_dir,
         checkbox: RECT::default(),
+        continue_box: RECT::default(),
 
         speed_buttons: [RECT::default(); 3],
         load_button: RECT::default(),
+        continue_button: RECT::default(),
+        continue_cross: RECT::default(),
+        started: 0.0,
 
         game_speed_buttons: [RECT::default(); 3],
         play_buttons: [RECT::default(); 2],
@@ -5701,7 +5940,7 @@ pub fn run() {
         KEYS_FROM_HOOK.with(|f| f.set(in_game));
         while let Some(e) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
             if !app.handle(e) {
-                app.end_game();
+                app.leave_game();
                 if app.cfg.windowed {
                     app.remember_window();
                     app.cfg.save(&app.exe_dir).ok();
@@ -5756,6 +5995,33 @@ fn smooth_refresh() -> Option<u32> {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    /// The row under the header fits the screen's shape: all of it full size on a wide one.
+    #[test]
+    fn options_row_fits() {
+        let row_h = 1080 / 26;
+        let boxes = row_h * 27 / 2;
+        for (w, search, speeds) in [(2560, 9, 11), (1920, 9, 11), (1728, 6, 11), (1620, 5, 10), (1440, 5, 8)] {
+            let room = w - 2 * (w / 12);
+            let (gap, search_w) = super::options_row(room, row_h, boxes);
+            assert!(search_w >= row_h * search, "{w}: search {search_w}");
+            assert!(room - search_w - 3 * gap - boxes >= row_h * speeds, "{w}: speeds {}", room - search_w - 3 * gap - boxes);
+        }
+    }
+
+    /// A slot's "Delete?" button is on its picture and clear of its cross, whatever the size.
+    #[test]
+    fn delete_buttons_keep_apart() {
+        for row_h in 16..90 {
+            for th in row_h * 3 / 2..=row_h * 3 {
+                let thumb = super::RECT { left: 100, top: 50, right: 100 + th * 4 / 3, bottom: 50 + th };
+                let (x, b) = (super::slot_cross(thumb, row_h), super::slot_confirm(thumb, row_h));
+                assert!(b.top - 2 > x.bottom, "row {row_h}, picture {th}");
+                assert!(b.bottom + 2 <= thumb.bottom && b.bottom - b.top >= row_h / 2, "row {row_h}, picture {th}");
+                assert!(x.right == thumb.right && x.top == thumb.top);
+            }
+        }
+    }
 
     #[test]
     fn resizing_keeps_the_screen_shape() {

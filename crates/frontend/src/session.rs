@@ -25,6 +25,8 @@ pub struct Session {
     port1: crate::pacing::Port1,
     /// Paused: key presses and mouse movement are left out, not saved up.
     pub paused: bool,
+    /// Gone on from a snapshot, rather than started afresh.
+    pub restored: bool,
 }
 
 
@@ -87,7 +89,7 @@ impl Session {
             m.bus.floppy.load(machine::floppies::load(&game.floppies)?);
             None
         };
-        Ok(Session { m, game: game.clone(), disk, swaps_seen: 0, input: Input::default(), reference: None, whdloads: whdloads.to_vec(), max: false, controls: Default::default(), port1: Default::default(), paused: false })
+        Ok(Session { m, game: game.clone(), disk, swaps_seen: 0, input: Input::default(), reference: None, whdloads: whdloads.to_vec(), max: false, controls: Default::default(), port1: Default::default(), paused: false, restored: false })
     }
 
     /// The game's speed, at the start or while it runs: Fixed an A500 (7 MHz) or a stock
@@ -296,7 +298,9 @@ impl Session {
         let dict = machine::snapref::rebuild(&self.game.dir, &self.whdloads, &self.m.bus.kick, &refs, Some(kept))?;
         // Keys and buttons held now mean nothing to the restored machine.
         self.release_all();
-        self.m.load_state(data, &dict).map_err(|e| e.to_string())
+        self.m.load_state(data, &dict).map_err(|e| e.to_string())?;
+        self.restored = true;
+        Ok(())
     }
 
     /// Copy files the game changed (saves, high scores) back into its folder.
@@ -336,6 +340,59 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leaves the game given by AMIGA_GAME_COPY (a copy: its files are changed) and goes on
+    /// from there in a new session, though the game's files have changed since, twice over:
+    /// it plays on exactly as if it had never been left.
+    #[test]
+    fn real_game_continues() {
+        use crate::snapshots;
+        let (Ok(k), Ok(g), Ok(w)) = (std::env::var("AMIGA_KICK"), std::env::var("AMIGA_GAME_COPY"), std::env::var("AMIGA_WHDLOAD")) else {
+            eprintln!("skipped: set AMIGA_KICK, AMIGA_GAME_COPY and AMIGA_WHDLOAD");
+            return;
+        };
+        let whdloads = machine::whdload::find_whdload(w.as_ref());
+        let kick = crate::config::load_kickstart(k.as_ref()).unwrap();
+        let game = machine::whdload::game_in_dir(g.as_ref()).unwrap();
+        let start = || Session::start(&kick, &machine::kicklib::collect(&kick, &[]), &whdloads, &game, false).unwrap();
+        let mut audio = Vec::new();
+        let mut run = |s: &mut Session, n: usize| {
+            audio.clear();
+            for _ in 0..n {
+                s.frame(&mut audio, 1);
+            }
+            (s.framebuffer().to_vec(), audio.clone())
+        };
+        let dir = std::env::temp_dir().join(format!("bbplace{}", std::process::id()));
+        let (path, kept) = (snapshots::place_path(&dir), dir.join(snapshots::KEPT));
+        let mut s = start();
+        run(&mut s, 2000);
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            let state = s.snapshot();
+            let info = snapshots::SlotInfo { when: "now".into(), thumb_w: 1, thumb_h: 1, thumb: vec![0] };
+            snapshots::save(&path, &info, &state).unwrap();
+            eprintln!("place saved in {:?}, {} KB", t.elapsed(), state.len() / 1024);
+            // Every file it may refer to is overwritten, the old ones kept first.
+            for f in std::fs::read_dir(&game.dir).unwrap().flatten().filter(|f| f.path().is_file()) {
+                let mut data = std::fs::read(f.path()).unwrap();
+                machine::snapref::preserve(&kept, &data).unwrap();
+                data.push(0);
+                std::fs::write(f.path(), data).unwrap();
+            }
+            let count = || std::fs::read_dir(&kept).unwrap().count();
+            let before = count();
+            snapshots::prune_kept(&dir);
+            eprintln!("kept files: {before}, {} still needed", count());
+            let mut again = start();
+            assert!(!again.restored);
+            again.restore(&snapshots::read_state(&path).unwrap(), &kept).unwrap();
+            assert!(again.restored);
+            assert!(run(&mut s, 300) == run(&mut again, 300), "it plays on the same");
+            s = again;
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// Plays the game given by AMIGA_GAME to its title screen with the real ROMs and the
     /// WHDLoad folder in AMIGA_WHDLOAD.

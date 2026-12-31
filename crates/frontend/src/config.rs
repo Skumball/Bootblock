@@ -25,6 +25,8 @@ pub struct Config {
     pub last_folder: Option<PathBuf>,
     /// Let WHDLoad show its splash window with the game's options before each game.
     pub whdload_options: bool,
+    /// Remember where each game is left, for its Continue button.
+    pub allow_continue: bool,
     /// Sound volume, 0..=100 (75 until the user changes it).
     pub volume: u8,
     /// Shown in a window rather than full screen, and where that window was (left, top,
@@ -68,7 +70,7 @@ impl Speed {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { roms: None, whdload: None, games: None, floppies: None, cleared: Vec::new(), last_folder: None, whdload_options: false, volume: 75, windowed: false, window: None, speed: Speed::Max, controls: Default::default(), profiles: vec![("Default".to_string(), Default::default()), ("WASD".to_string(), crate::controls::Controls::wasd())], profile: 0, favourites: Vec::new() }
+        Config { roms: None, whdload: None, games: None, floppies: None, cleared: Vec::new(), last_folder: None, whdload_options: false, allow_continue: false, volume: 75, windowed: false, window: None, speed: Speed::Max, controls: Default::default(), profiles: vec![("Default".to_string(), Default::default()), ("WASD".to_string(), crate::controls::Controls::wasd())], profile: 0, favourites: Vec::new() }
     }
 }
 
@@ -129,6 +131,7 @@ impl Config {
             let (k, v) = (k.trim(), v.trim());
             match k {
                 "whdload_options" => c.whdload_options = v == "1",
+                "allow_continue" => c.allow_continue = v == "1",
                 "windowed" => c.windowed = v == "1",
                 "window" => {
                     let n: Vec<i32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
@@ -254,7 +257,7 @@ impl Config {
     pub fn to_text(&self) -> String {
         let s = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         format!(
-            "roms={}\nwhdload={}\ngames={}\nfloppies={}\ncleared={}\nlast_folder={}\nwhdload_options={}\nsound_volume={}\nwindowed={}\nwindow={}\nprofile_in_use={}\n",
+            "roms={}\nwhdload={}\ngames={}\nfloppies={}\ncleared={}\nlast_folder={}\nwhdload_options={}\nallow_continue={}\nsound_volume={}\nwindowed={}\nwindow={}\nprofile_in_use={}\n",
             s(&self.roms),
             s(&self.whdload),
             s(&self.games),
@@ -262,6 +265,7 @@ impl Config {
             self.cleared.join(","),
             s(&self.last_folder),
             self.whdload_options as u8,
+            self.allow_continue as u8,
             self.volume,
             self.windowed as u8,
             self.window.map(|[x, y, w, h]| format!("{x},{y},{w},{h}")).unwrap_or_default(),
@@ -385,7 +389,7 @@ mod tests {
 
     #[test]
     fn round_trip_and_old_settings() {
-        let c = Config { roms: Some("C:\\Amiga\\ROMs".into()), whdload: Some("C:\\Amiga\\WHDLoad".into()), games: Some("D:\\Games".into()), floppies: Some("D:\\Floppies".into()), cleared: vec!["roms".into()], last_folder: Some("D:\\Floppies".into()), whdload_options: true, volume: 35, windowed: true, window: Some([-10, 20, 1280, 760]), speed: Speed::Fixed, controls: crate::controls::Controls { keys: [0xE048, 0xE050, 0xE04B, 0xE04D, 0x1D, 0x38], amiga: vec![(0x40, vec![crate::controls::Input::Key(0x39), crate::controls::Input::Button(0x8000)]), (0x20, vec![])], ..Default::default() }, profiles: Vec::new(), profile: 0, favourites: vec!["AlienBreed2AGA".to_string(), "Liberation/floppy".to_string()] };
+        let c = Config { roms: Some("C:\\Amiga\\ROMs".into()), whdload: Some("C:\\Amiga\\WHDLoad".into()), games: Some("D:\\Games".into()), floppies: Some("D:\\Floppies".into()), cleared: vec!["roms".into()], last_folder: Some("D:\\Floppies".into()), whdload_options: true, allow_continue: true, volume: 35, windowed: true, window: Some([-10, 20, 1280, 760]), speed: Speed::Fixed, controls: crate::controls::Controls { keys: [0xE048, 0xE050, 0xE04B, 0xE04D, 0x1D, 0x38], amiga: vec![(0x40, vec![crate::controls::Input::Key(0x39), crate::controls::Input::Button(0x8000)]), (0x20, vec![])], ..Default::default() }, profiles: Vec::new(), profile: 0, favourites: vec!["AlienBreed2AGA".to_string(), "Liberation/floppy".to_string()] };
         let mut c = c;
         c.profiles = vec![("Default".to_string(), c.controls.clone())];
         assert_eq!(Config::parse(&c.to_text()), c);
