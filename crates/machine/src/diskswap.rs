@@ -8,6 +8,13 @@
 //! functions, reads what is asked for from their arguments, and swaps the disk in (see
 //! `floppies::wanted_disk`); DOS sees the new disk and carries on, closing its
 //! requester by itself. Nothing in the guest is changed.
+//!
+//! A file asked for without a disk's name ("Game", "LIBS:x.library") normally says
+//! nothing about disks. But when a person has just swapped disks and the file is needed
+//! from another (see `floppies::disk_needed`), a plain "file not found" would end the
+//! game's start-up. That disk goes in, and the call waits at its first instruction until
+//! the system has seen the change (see `Machine::disk_wanted`): it can have missed it
+//! altogether while a game or an intro had the machine to itself.
 
 use crate::inspect;
 use crate::AmigaBus;
@@ -47,9 +54,16 @@ pub struct Hooks {
     pub pcs: Vec<(u32, Kind)>,
     /// Which of WATCHED have been found.
     found: [bool; 12],
+    /// Where dos Open is.
+    open: u32,
 }
 
 impl Hooks {
+    /// Whether dos Open is at `pc`.
+    pub fn is_open(&self, pc: u32) -> bool {
+        self.open == pc
+    }
+
     /// Look for the functions not found yet (the libraries open as the system starts).
     pub fn resolve(&mut self, bus: &AmigaBus) {
         if self.found.iter().all(|&f| f) {
@@ -69,6 +83,9 @@ impl Hooks {
             }
             let target = (bus.peek32(at) << 16) | (bus.peek32(at + 4) >> 16);
             self.found[i] = true;
+            if (name, lvo) == ("dos.library", 30) {
+                self.open = target;
+            }
             if target != 0 && target & 1 == 0 && !self.pcs.iter().any(|&(p, _)| p == target) {
                 self.pcs.push((target, kind));
             }
@@ -127,7 +144,7 @@ pub fn request_text(kind: Kind, d: &[u32; 8], a: &[u32; 8], bus: &AmigaBus) -> O
     }
 }
 
-fn cstr(bus: &AmigaBus, mut a: u32, max: usize) -> String {
+pub fn cstr(bus: &AmigaBus, mut a: u32, max: usize) -> String {
     let mut s = String::new();
     if a == 0 {
         return s;

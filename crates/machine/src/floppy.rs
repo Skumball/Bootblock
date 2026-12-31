@@ -49,6 +49,15 @@ struct Dma {
     sync: bool,
 }
 
+/// A person's disk swap.
+#[derive(Clone, Debug)]
+pub struct ByHand {
+    /// The disk that was in before.
+    pub before: Option<usize>,
+    /// The files on each disk (see `floppies::file_lists`).
+    pub files: Vec<Vec<String>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Floppy {
     cylinder: u8,
@@ -74,6 +83,21 @@ pub struct Floppy {
     swap_to: Option<usize>,
     /// Disk swaps made (for the frontend to show).
     pub swaps: u32,
+    /// From when a person swaps disks until the game is seen to use a file on the one they
+    /// put in (see `insert_by_hand`).
+    pub by_hand: Option<ByHand>,
+    /// A disk a person has picked, waiting for the game to finish loading, and the lines it
+    /// has waited.
+    hand_next: Option<(usize, u32)>,
+    /// The track last read, and the lines since a transfer moved on to another.
+    last_track: Option<u8>,
+    still: u32,
+    /// The disk a person put in that turned out to be the wrong one: put in again, it stays.
+    overruled: Option<usize>,
+    /// Lines since the drive was last busy: a transfer, or a change the system hasn't seen.
+    quiet: u32,
+    /// The disk that is in needs no more waiting for (see `settled`).
+    seen: bool,
 }
 
 impl Default for Floppy {
@@ -94,6 +118,13 @@ impl Default for Floppy {
             swap_in: 0,
             swap_to: None,
             swaps: 0,
+            by_hand: None,
+            hand_next: None,
+            last_track: None,
+            still: 0,
+            overruled: None,
+            quiet: 0,
+            seen: false,
         }
     }
 }
@@ -142,11 +173,73 @@ impl Floppy {
         // (the latch says so either way).
         self.swap_in = 3 * REVOLUTION_LINES / 2;
         self.swaps += 1;
+        self.quiet = 0;
+        self.seen = false;
+        self.by_hand = None;
+        self.hand_next = None;
+    }
+
+    /// `insert`, as picked by a person: possibly not the disk the game needs next, which
+    /// is watched for (see `diskswap`).
+    /// It goes in once the game isn't loading, as a person would wait for the drive's light.
+    pub fn insert_by_hand(&mut self, i: usize) {
+        self.hand_next = (i < self.disks.len() && self.in_drive() != Some(i)).then_some((i, 0));
+        self.hand_swap();
+    }
+
+    /// Put in the disk a person picked, if it's time to.
+    fn hand_swap(&mut self) {
+        // Loading: moving on from track to track (not reading one over and over, as a game
+        // waiting for a disk may), with gaps of up to half a second.
+        const GAP: u32 = 5 * REVOLUTION_LINES / 2;
+        const LONGEST: u32 = 50 * REVOLUTION_LINES;
+        let Some((i, waited)) = self.hand_next.as_mut() else { return };
+        *waited += 1;
+        if self.last_track.is_some() && self.still < GAP && *waited < LONGEST {
+            return;
+        }
+        let i = *i;
+        // Swapped more than once: the one from before the first counts.
+        let before = self.by_hand.take().map_or(self.in_drive(), |h| h.before);
+        self.insert(i);
+        // Before anything was read, it's simply the disk to start from.
+        if self.overruled != Some(i) && self.last_track.is_some() {
+            self.by_hand = Some(ByHand { before, files: crate::floppies::file_lists(&self.disks) });
+        }
+        self.overruled = None;
+    }
+
+    /// The disk put in by hand is the wrong one: put in `i` instead.
+    pub fn overrule(&mut self, i: usize) {
+        let was = self.in_drive();
+        self.insert(i);
+        self.overruled = was;
+    }
+
+    /// The system has noticed the disk that is in, and may be reading it still.
+    pub fn being_read(&self) -> bool {
+        !self.changed && !self.settled()
+    }
+
+    /// Take the disk that is in as seen (see `settled`).
+    pub fn set_seen(&mut self) {
+        self.seen = true;
+    }
+
+    /// The system has seen the disk that is in, and finished reading what it wants of it.
+    pub fn settled(&self) -> bool {
+        // The file system looks at a new disk about half a second after the drive says so.
+        self.seen || self.quiet >= 5 * REVOLUTION_LINES
     }
 
     /// The disk in the drive, or on its way in (see `insert`).
-    pub fn disk_in(&self) -> Option<usize> {
+    pub fn in_drive(&self) -> Option<usize> {
         self.swap_to.or(self.inserted)
+    }
+
+    /// `in_drive`, or the one a person has picked to go in next.
+    pub fn disk_in(&self) -> Option<usize> {
+        self.hand_next.map(|(i, _)| i).or(self.in_drive())
     }
 
     /// CIA-B port B changed: /MTR (7), /SEL3-0 (6-3), /SIDE (2), DIR (1), /STEP (0).
@@ -244,6 +337,10 @@ impl Floppy {
                 self.inserted = self.swap_to.take();
             }
         }
+        self.still = self.still.saturating_add(1);
+        self.hand_swap();
+        let busy = self.changed || self.dma.is_some();
+        self.quiet = if busy { 0 } else { self.quiet.saturating_add(1) };
         let spinning = self.motor && self.inserted.is_some();
         // Two words go by a line (6250 a revolution of 3125 lines).
         self.pos = (self.pos + 2) % TRACK_WORDS as u32;
@@ -264,6 +361,11 @@ impl Floppy {
         };
         if std::env::var_os("AMIGA_DISK_TRACE").is_some() {
             eprintln!("DISK {} cyl {} head {} pos {} ptr {:06X} words {} sync {} disk {:?} motor {}", if dma.write { "write" } else { "read" }, self.cylinder, self.upper as u8, self.pos, dma.ptr, dma.words, dma.sync, self.inserted, self.motor);
+        }
+        let index = self.track_index() as u8;
+        if dma.write || self.last_track != Some(index) {
+            self.last_track = Some(index);
+            self.still = 0;
         }
         let mask = chip.len() - 1;
         let mut ptr = dma.ptr as usize;
@@ -412,6 +514,8 @@ impl snap::Snap for Floppy {
         self.inserted = idx(b.0).filter(|&i| i < self.disks.len());
         (self.dsklen, self.pos, self.index_in, self.swap_in) = (b.1, b.2 % TRACK_WORDS as u32, b.3, b.4);
         self.swap_to = idx(b.5).filter(|&i| i < self.disks.len());
+        (self.by_hand, self.hand_next, self.overruled, self.quiet) = (None, None, None, 0);
+        (self.last_track, self.still) = (Some(0), 0);
         let mut dma: Option<(u32, u32, bool, bool)> = None;
         r.get(&mut dma)?;
         self.dma = dma.map(|(ptr, words, write, sync)| Dma { ptr, words, write, sync });

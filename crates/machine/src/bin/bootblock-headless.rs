@@ -469,7 +469,7 @@ fn main() {
         ran += 1;
         for &(n, f) in &inserts {
             if f == i {
-                m.bus.floppy.insert(n);
+                m.bus.floppy.insert_by_hand(n);
             }
         }
         if let Some((file, n)) = &save_state {

@@ -65,8 +65,9 @@ switches between them.
 
 Give each game its own folder of `.adf` files (or `.zip` files with one `.adf` in each)
 and name them Disk 1, Disk 2 and so on. Bootblock starts from the first and usually swaps
-disks by itself; if a game still asks for one, press F11. Saves go to a `Saves` folder
-beside the disks, and your original files are never changed.
+disks by itself; if a game still asks for one, press F11 (a wrong pick is usually put right
+for you). Saves go to a `Saves` folder beside the disks, and your original files are never
+changed.
 
 ## Good to know
 

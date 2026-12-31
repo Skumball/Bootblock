@@ -109,6 +109,8 @@ pub struct Machine {
     pub swap_hooks: diskswap::Hooks,
     /// Disks asked for: (frame, what was asked, the disk put in).
     pub disk_requests: Vec<(u64, String, Option<usize>)>,
+    /// A dos call is waiting for the disk put in for it, until this CPU clock at most.
+    disk_hold: Option<u64>,
 }
 
 /// The CPU runs its own work at twice the speed of a 28 MHz 68030 (in sixteenths: 32 =
@@ -245,6 +247,7 @@ impl Machine {
             ipl_settled: u32::MAX,
             swap_hooks: Default::default(),
             disk_requests: Vec::new(),
+            disk_hold: None,
         };
         m.reset();
         m
@@ -302,6 +305,7 @@ impl Machine {
         self.ipl_out = 0;
         self.ipl_settled = u32::MAX;
         self.swap_hooks = Default::default();
+        self.disk_hold = None;
         self.cpu.set_ipl(0);
         self.line = 0;
         self.frame = 0;
@@ -346,8 +350,8 @@ impl Machine {
                     });
                 }
                 self.bus.cur_pc = self.cpu.pc;
-                if !self.swap_hooks.pcs.is_empty() {
-                    self.disk_wanted();
+                if !self.swap_hooks.pcs.is_empty() && self.disk_wanted(next) {
+                    continue;
                 }
                 if !self.log_pcs.is_empty() && self.log_pcs.contains(&self.cpu.pc) && self.pc_log.len() < 2000 {
                     self.pc_log.push((self.frame, self.cpu.pc, self.cpu.d, self.cpu.a));
@@ -382,8 +386,8 @@ impl Machine {
         let scale = Scale::new(self.cpu_speed);
         while self.cpu.cycles < next {
             self.bus.cur_pc = self.cpu.pc;
-            if HOOKS {
-                self.disk_wanted();
+            if HOOKS && self.disk_wanted(next) {
+                continue;
             }
             self.step_cpu(next, scale);
             if self.cpu.pc < self.cpu.last_pc() {
@@ -446,11 +450,65 @@ impl Machine {
     }
 
     /// The CPU is about to run one of the functions a disk is asked for through: put in
-    /// the disk it names (see `diskswap`).
+    /// the disk it names (see `diskswap`). True if the call has to wait for that disk: the
+    /// CPU's time has moved on, and it runs only what interrupts bring.
     #[cold]
-    fn disk_wanted(&mut self) {
+    fn disk_wanted(&mut self, next: u64) -> bool {
         let pc = self.cpu.pc;
-        let Some(&(_, kind)) = self.swap_hooks.pcs.iter().find(|&&(p, _)| p == pc) else { return };
+        let Some(&(_, kind)) = self.swap_hooks.pcs.iter().find(|&&(p, _)| p == pc) else { return false };
+        if kind == diskswap::Kind::DosPath && self.disk_hold.is_none() && self.bus.floppy.by_hand.is_some() {
+            // The system may be looking at the disk put in: let it finish first.
+            if !self.bus.floppy.being_read() {
+                self.wrong_disk(pc);
+                self.disk_named(kind);
+            }
+            if !self.bus.floppy.settled() {
+                // Seen within a few seconds, or something else is wrong.
+                self.disk_hold = Some(self.cpu.cycles + 6 * 50 * 313 * CPU_PER_LINE);
+            }
+        }
+        if let (diskswap::Kind::DosPath, Some(until)) = (kind, self.disk_hold) {
+            if self.cpu.cycles < until && !self.bus.floppy.settled() {
+                // An interrupt is taken before the instruction here; the rest waits.
+                if self.ipl_out > (self.cpu.sr() >> 8) as u8 & 7 {
+                    return false;
+                }
+                self.cpu.cycles = (self.cpu.cycles + 64).min(next.max(self.cpu.cycles + 1));
+                return true;
+            }
+            // Seen, or given up on: the next call doesn't wait again.
+            self.disk_hold = None;
+            self.bus.floppy.set_seen();
+            if self.bus.floppy.by_hand.is_some() {
+                return self.disk_wanted(next);
+            }
+        }
+        self.disk_named(kind);
+        false
+    }
+
+    /// A dos call is given a path and a person has put the disk in: if the file is needed
+    /// from another disk, put that in.
+    fn wrong_disk(&mut self, pc: u32) {
+        let fl = &self.bus.floppy;
+        let (Some(hand), Some(now)) = (&fl.by_hand, fl.in_drive()) else { return };
+        let path = diskswap::cstr(&self.bus, self.cpu.d[1], 256);
+        let Some(i) = floppies::disk_needed(&path, &hand.files, now, hand.before) else { return };
+        // A file being written goes to the disk the person chose.
+        const MODE_NEWFILE: u32 = 1006;
+        let writes = self.cpu.d[2] == MODE_NEWFILE && self.swap_hooks.is_open(pc);
+        if i == now || writes {
+            self.bus.floppy.by_hand = None;
+        } else {
+            self.bus.floppy.overrule(i);
+            if self.disk_requests.len() < 100 {
+                self.disk_requests.push((self.frame, path, Some(i)));
+            }
+        }
+    }
+
+    /// Put in the disk that what the CPU is about to run asks for by name.
+    fn disk_named(&mut self, kind: diskswap::Kind) {
         let Some(text) = diskswap::request_text(kind, &self.cpu.d, &self.cpu.a, &self.bus) else { return };
         let disks = &self.bus.floppy.disks;
         let want = if kind == diskswap::Kind::DosPath {

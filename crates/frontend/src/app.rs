@@ -901,14 +901,14 @@ fn star_icon(size: i32, fill: u32, edge: u32, bg: u32) -> Vec<u32> {
 }
 
 /// A ReadMe or Manual button's picture, `size` pixels square (0x00RRGGBB, top row first):
-/// a round button in `fill` with a white "i" or an open book, its rim white, or a thicker
-/// `ring` colour when lit, on `bg`. Drawn smoothly, as the refresh icon.
-fn doc_icon(size: i32, doc: Doc, fill: u32, ring: Option<u32>, bg: u32) -> Vec<u32> {
+/// a round button in `fill` with a white "i" or an open book and the other buttons' border,
+/// `rim` thick, on `bg`. Drawn smoothly, as the refresh icon.
+fn doc_icon(size: i32, doc: Doc, fill: u32, rim: i32, bg: u32) -> Vec<u32> {
     let s = size as f64;
     let c = s / 2.0;
     let outer = s / 2.0 - 0.5;
-    let rim = if ring.is_some() { (s * 0.09).max(2.0) } else { (s * 0.045).max(1.0) };
-    let rim_colour = ring.unwrap_or(0xFF_FFFF);
+    // BORDER, as a pixel.
+    const RIM: u32 = 0x40_78D0;
     const WHITE: u32 = 0xFF_FFFF;
     // The glyph, in units of the button's radius from its centre.
     let glyph = |u: f64, v: f64| -> bool {
@@ -945,8 +945,8 @@ fn doc_icon(size: i32, doc: Doc, fill: u32, ring: Option<u32>, bg: u32) -> Vec<u
         let d = (dx * dx + dy * dy).sqrt();
         if d > outer {
             None
-        } else if d > outer - rim {
-            Some(rim_colour)
+        } else if d > outer - rim as f64 {
+            Some(RIM)
         } else if glyph(dx / outer, dy / outer) {
             Some(WHITE)
         } else {
@@ -1168,6 +1168,29 @@ unsafe fn fill_colour(dc: HDC, r: &RECT, c: u32) {
     DeleteObject(b);
 }
 
+/// The colour of every button's and pop-up's border, and of the lines that go with them.
+const BORDER: u32 = rgb(0x40, 0x78, 0xD0);
+
+/// How thick those borders are.
+fn border_width(row_h: i32) -> i32 {
+    (row_h / 20).max(1)
+}
+
+/// A border just inside `r`, in `colour`.
+unsafe fn draw_border(dc: HDC, r: &RECT, row_h: i32, colour: u32) {
+    let t = border_width(row_h);
+    let b = CreateSolidBrush(colour);
+    for edge in [
+        RECT { bottom: r.top + t, ..*r },
+        RECT { top: r.bottom - t, ..*r },
+        RECT { right: r.left + t, ..*r },
+        RECT { left: r.right - t, ..*r },
+    ] {
+        FillRect(dc, &edge, b);
+    }
+    DeleteObject(b);
+}
+
 /// Fills `r` in two colours split corner to corner, bottom left to top right: `a` above
 /// the line, `b` below it.
 unsafe fn fill_split(dc: HDC, r: &RECT, a: u32, b: u32) {
@@ -1334,7 +1357,7 @@ unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, li
         let v: Vec<u16> = s.encode_utf16().collect();
         TextOutW(dc, x, mid - font_h / 2, v.as_ptr(), v.len() as i32);
     };
-    let line = speed_line(row_h);
+    let line = border_width(row_h);
     let strip = match place {
         SpeedRow::Header { left, top, right } => {
             SetTextColor(dc, rgb(0xC0, 0xC8, 0xE0));
@@ -1345,20 +1368,11 @@ unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, li
             RECT { left: l, top, right: l + w, bottom: top + row_h }
         }
         SpeedRow::Game { left, top } => {
-            let pad = row_h / 5;
-            let l = left + pad;
             // (As high as the buttons at the other side of the window.)
-            let bottom = top + row_h * 6 / 5;
-            let strip = RECT { left: l, top: top + pad, right: l + row_h * 6 + line, bottom: bottom - pad };
-            let panel = CreateSolidBrush(FOOTER_BG);
-            FillRect(dc, &RECT { left, top, right: strip.right + pad, bottom }, panel);
-            DeleteObject(panel);
-            strip
+            RECT { left, top, right: left + row_h * 32 / 5 + line, bottom: top + row_h * 6 / 5 }
         }
     };
-    let edge = CreateSolidBrush(rgb(0x40, 0x78, 0xD0));
-    FillRect(dc, &strip, edge);
-    DeleteObject(edge);
+    fill_colour(dc, &strip, BORDER);
     let buttons = speed_buttons(strip, line);
     for (r, speed) in buttons.iter().zip(SPEEDS) {
         let (on, lit) = (speed == chosen, lit == Some(speed));
@@ -1378,11 +1392,6 @@ unsafe fn draw_speed_row(dc: HDC, place: SpeedRow, row_h: i32, chosen: Speed, li
     SelectObject(dc, old_font);
     DeleteObject(font);
     buttons
-}
-
-/// How thick the speed buttons' lines are.
-fn speed_line(row_h: i32) -> i32 {
-    (row_h / 20).max(1)
 }
 
 /// The speeds to choose from, slowest first.
@@ -1592,7 +1601,14 @@ const FOLDER_LABELS: [&str; 4] = ["ROM\u{2026}", "WHDLoad\u{2026}", "WHDLoad gam
 /// Spacing of the folder buttons in the Paths menu, in eighths of a row.
 const FOLDER_STEP: i32 = 9;
 
-/// Where the tick box and search row sits, under the title, in eighths of a row.
+/// The header, a bar across the window with the title and its buttons: its height, and
+/// where they start, in the middle of it.
+fn header_bar(row_h: i32) -> (i32, i32) {
+    let height = row_h * 2;
+    (height, (height - row_h * 6 / 5) / 2)
+}
+
+/// Where the tick box and search row sits, under the header, in eighths of a row.
 const HEADER_ROW: i32 = 21;
 
 /// The games to list: the games folder's and the floppies folder's (which may itself be
@@ -1672,7 +1688,7 @@ impl App {
         let (w, _) = client_size(self.hwnd);
         let row_h = self.layout().0;
         let bsz = row_h * 6 / 5;
-        let (margin, by0) = if self.session.is_some() { game_corner(row_h) } else { (w / 12, row_h) };
+        let (margin, by0) = if self.session.is_some() { game_corner(row_h) } else { (w / 12, header_bar(row_h).1) };
         let gap = row_h / 3;
         let close = RECT { left: w - margin - bsz, top: by0, right: w - margin, bottom: by0 + bsz };
         let window = RECT { left: close.left - bsz - gap, top: by0, right: close.left - gap, bottom: by0 + bsz };
@@ -1882,7 +1898,7 @@ impl App {
         // the other side of the window. The one in use shows Play, which it goes back to.
         let (_, top) = game_corner(row_h);
         let size = row_h * 6 / 5;
-        let mut left = self.game_speed_buttons[2].right + speed_line(row_h) + row_h / 5;
+        let mut left = self.game_speed_buttons[2].right + border_width(row_h);
         for (i, mode) in [Play::Paused, Play::Fast].into_iter().enumerate() {
             left += row_h / 3;
             let on = self.play == mode;
@@ -1890,6 +1906,7 @@ impl App {
             let picture = if on { Play::Normal } else { mode };
             blit_pixels(dc, left, top, size, &play_icon(size, picture, 0xFF_FFFF, bg));
             self.play_buttons[i] = RECT { left, top, right: left + size, bottom: top + size };
+            draw_border(dc, &self.play_buttons[i], row_h, BORDER);
             left += size;
         }
     }
@@ -2341,7 +2358,6 @@ impl App {
         let lay = self.controls_menu_layout();
         let (panel, cells, defaults, close) = (lay.panel, lay.cells, lay.defaults, lay.close);
         let pad = row_h / 2;
-        let frame = CreateSolidBrush(rgb(0x30, 0x60, 0xB0));
         let bg = CreateSolidBrush(rgb(0x18, 0x22, 0x40));
         let cell_bg = CreateSolidBrush(rgb(0x28, 0x3C, 0x68));
         let lit = CreateSolidBrush(rgb(0x30, 0x60, 0xB0));
@@ -2349,10 +2365,8 @@ impl App {
         let accent = CreateSolidBrush(rgb(0xFF, 0xB0, 0x40));
         // An input being pressed lights what it works.
         let pressed_bg = CreateSolidBrush(rgb(0xFF, 0xE6, 0xB0));
-        let white_brush = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
-        // A border three times the snapshot menu's, the extra growing outwards.
-        FillRect(dc, &RECT { left: panel.left - 4, top: panel.top - 4, right: panel.right + 4, bottom: panel.bottom + 4 }, frame);
-        FillRect(dc, &RECT { left: panel.left + 2, top: panel.top + 2, right: panel.right - 2, bottom: panel.bottom - 2 }, bg);
+        FillRect(dc, &panel, bg);
+        draw_border(dc, &panel, row_h, BORDER);
         let face = wide("Segoe UI");
         let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         let bold = CreateFontW(row_h * 3 / 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -2375,12 +2389,13 @@ impl App {
         // the menu is for them, so a line parts it from the rest.
         text(panel.left + pad, panel.top + pad + ty, CONTROLS_HEADING);
         let rule = panel.top + pad + row_h + row_h / 4;
-        FillRect(dc, &RECT { left: panel.left + pad, top: rule, right: panel.right - pad, bottom: rule + 2 }, frame);
+        fill_colour(dc, &RECT { left: panel.left + pad, top: rule, right: panel.right - pad, bottom: rule + border_width(row_h) }, BORDER);
         let player = menu.player;
         {
             let r = lay.player;
             let open = self.pick.as_ref().is_some_and(|p| p.kind == pick::Kind::Player);
             FillRect(dc, &r, if menu.two && (open || self.hover == Hover::ControlsCell(8, true)) { lit } else { cell_bg });
+            draw_border(dc, &r, row_h, BORDER);
             let ink = if menu.two { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0x60, 0x70, 0x90) };
             SelectObject(dc, font);
             SetTextColor(dc, ink);
@@ -2419,6 +2434,7 @@ impl App {
                     cell_bg
                 };
                 FillRect(dc, r, brush);
+                draw_border(dc, r, row_h, BORDER);
                 SetTextColor(dc, if waiting || pressed { rgb(0x10, 0x18, 0x30) } else { rgb(0xE0, 0xE8, 0xF8) });
                 let label = match (waiting, key) {
                     _ if none => String::new(),
@@ -2442,6 +2458,7 @@ impl App {
         for (k, r) in crate::amiga_keys::KEYS.iter().zip(&lay.keys) {
             if player == 1 {
                 FillRect(dc, r, none_bg);
+                draw_border(dc, r, row_h, BORDER);
                 SetTextColor(dc, rgb(0x50, 0x5C, 0x7A));
                 centred(r, k.label);
                 continue;
@@ -2465,18 +2482,9 @@ impl App {
                     fill_split(dc, r, top_left, bottom_right);
                 }
             }
-            if self.hover == Hover::AmigaKey(k.code) && !waiting {
-                // Under the mouse: a white edge, the colours still showing.
-                let e = 2;
-                for edge in [
-                    RECT { bottom: r.top + e, ..*r },
-                    RECT { top: r.bottom - e, ..*r },
-                    RECT { right: r.left + e, ..*r },
-                    RECT { left: r.right - e, ..*r },
-                ] {
-                    FillRect(dc, &edge, white_brush);
-                }
-            }
+            // Under the mouse: a white border, the colours still showing.
+            let lit = self.hover == Hover::AmigaKey(k.code) && !waiting;
+            draw_border(dc, r, row_h, if lit { rgb(0xFF, 0xFF, 0xFF) } else { BORDER });
             SetTextColor(dc, if waiting || pressed { rgb(0x10, 0x18, 0x30) } else if inputs.is_empty() { rgb(0x70, 0x80, 0xA0) } else { rgb(0xF0, 0xF4, 0xFF) });
             centred(r, k.label);
         }
@@ -2534,10 +2542,11 @@ impl App {
             let hover = self.hover == Hover::ControlsCell(9 + i, true);
             let usable = several || !matches!(i, 0 | 2 | 4);
             if i == 1 && renaming.is_some() {
-                FillRect(dc, r, accent);
-                FillRect(dc, &RECT { left: r.left + 2, top: r.top + 2, right: r.right - 2, bottom: r.bottom - 2 }, bg);
+                FillRect(dc, r, bg);
+                draw_border(dc, r, row_h, rgb(0xFF, 0xB0, 0x40));
             } else {
                 FillRect(dc, r, if hover && usable { lit } else { cell_bg });
+                draw_border(dc, r, row_h, BORDER);
             }
             let ink = if usable { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0x60, 0x70, 0x90) };
             if i == 1 {
@@ -2560,11 +2569,12 @@ impl App {
         }
         for (r, label, h) in [(defaults, "Defaults", Hover::ControlsCell(6, true)), (close, "Close", Hover::ControlsCell(7, true))] {
             FillRect(dc, &r, if self.hover == h { lit } else { cell_bg });
+            draw_border(dc, &r, row_h, BORDER);
             SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
             centred(&r, label);
         }
         SelectObject(dc, old_font);
-        for o in [frame, bg, cell_bg, lit, none_bg, accent, pressed_bg, white_brush, font, bold, small] {
+        for o in [bg, cell_bg, lit, none_bg, accent, pressed_bg, font, bold, small] {
             DeleteObject(o);
         }
     }
@@ -2616,7 +2626,7 @@ impl App {
         // A click anywhere finishes a new name.
         self.finish_rename(true);
         let panel = self.controls_menu_layout().panel;
-        let inside_panel = x >= panel.left - 4 && x < panel.right + 4 && y >= panel.top - 4 && y < panel.bottom + 4;
+        let inside_panel = x >= panel.left && x < panel.right && y >= panel.top && y < panel.bottom;
         match self.controls_menu_hover(x, y) {
             Hover::ControlsCell(6, _) => {
                 let player = self.controls_menu.as_ref().map_or(0, |m| m.player);
@@ -3806,12 +3816,12 @@ impl App {
         self.kick_missing.is_empty() && (self.games_dir.is_some() || self.floppies_dir.is_some()) && (self.games_dir.is_none() || !self.whdloads.is_empty())
     }
 
-    /// The open Paths menu's panel: under its button, three quarters of the list's
+    /// The open Paths menu's panel: under the header, three quarters of the list's
     /// width, centred.
     fn paths_panel(&self, w: i32) -> RECT {
         let row_h = self.layout().0;
         let margin = w / 12;
-        let top = self.paths_button.bottom + row_h / 4;
+        let top = header_bar(row_h).0 + row_h / 4;
         let rows = row_h * (3 * FOLDER_STEP + 8) / 8;
         let half = (w - 2 * margin + 2 * (row_h / 3)) * 3 / 8;
         RECT { left: w / 2 - half, top, right: w / 2 + half, bottom: top + rows + 2 * (row_h / 3) }
@@ -3893,10 +3903,12 @@ impl App {
         }
     }
 
-    /// The open ReadMe or Manual: a panel over the list, its bottom just above the title
-    /// (`above`) with a point down to its button, as wide as its longest line allows.
-    unsafe fn draw_doc_panel(&mut self, dc: HDC, row_h: i32, margin: i32, above: i32) {
+    /// The open ReadMe or Manual: a panel over the list and nothing else, from the list's
+    /// bottom up (all of it, for a long one), with a point down to its button, as wide as
+    /// its longest line allows.
+    unsafe fn draw_doc_panel(&mut self, dc: HDC, margin: i32) {
         let (w, _) = client_size(self.hwnd);
+        let (row_h, list_top, rows) = self.layout();
         let k = |d: Doc| if d == Doc::ReadMe { 0 } else { 1 };
         let Some(button) = self.doc_panel.as_ref().map(|p| self.doc_buttons[k(p.doc)]) else { return };
         if button.right <= button.left {
@@ -3920,21 +3932,23 @@ impl App {
         let bar = (row_h / 4).max(5);
         let longest = panel.lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as i32;
         let head_h = row_h;
-        let bottom = above - row_h / 3;
-        let top_limit = row_h * 5 / 2;
+        // (The border goes outside these.)
+        let t = border_width(row_h);
+        let bottom = list_top + rows as i32 * row_h - t;
+        let top_limit = list_top + t;
         let room = ((bottom - top_limit - head_h - 2 * pad) / line_h).max(1) as usize;
         let shown = panel.lines.len().min(room);
         panel.shown = shown;
         panel.scroll(0);
         let scrolls = panel.lines.len() > shown;
         let pw = (longest * cw + 2 * pad + if scrolls { bar + pad / 2 } else { 0 }).max(row_h * 16).min(w - 2 * margin);
-        let ph = head_h + shown as i32 * line_h + 2 * pad;
+        // (A long one takes the whole list, not just what its whole lines fill.)
+        let ph = if scrolls { bottom - top_limit } else { head_h + shown as i32 * line_h + 2 * pad };
         // Under its button where it fits, else as far left as it must go.
         let left = (button.left - row_h).min(w - margin - pw).max(margin);
         let rect = RECT { left, top: bottom - ph, right: left + pw, bottom };
-        let border = CreateSolidBrush(rgb(0xFF, 0xB0, 0x40));
+        let border = CreateSolidBrush(BORDER);
         let fill = CreateSolidBrush(rgb(0x18, 0x24, 0x44));
-        let t = 3;
         FillRect(dc, &RECT { left: rect.left - t, top: rect.top - t, right: rect.right + t, bottom: rect.bottom + t }, border);
         FillRect(dc, &rect, fill);
         // The point down to the button.
@@ -4039,6 +4053,10 @@ impl App {
             };
             let white = CreateSolidBrush(rgb(0xE0, 0xE8, 0xF8));
             FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, bg);
+            // The header: a bar like the footer, with a line along its bottom.
+            let (bar_h, bar_top) = header_bar(row_h);
+            fill_colour(dc, &RECT { left: 0, top: 0, right: w, bottom: bar_h }, FOOTER_BG);
+            fill_colour(dc, &RECT { left: 0, top: bar_h, right: w, bottom: bar_h + border_width(row_h) }, BORDER);
             let face = wide("Segoe UI");
             let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
             let bold = CreateFontW(row_h * 3 / 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -4064,7 +4082,7 @@ impl App {
             };
             // Every game listed: WHDLoad ones and floppy ones alike.
             let title = |count: &str| format!("Bootblock  \u{2022}  {count}");
-            let tw = text(margin, row_h, &title(&count));
+            let tw = text(margin, bar_top, &title(&count));
             // After the count: the Paths menu's button, then close beside it the Refresh
             // button (look through the folders again). They stay put as the count changes,
             // clear of the widest one (only thousands of games push them along).
@@ -4074,8 +4092,8 @@ impl App {
             let tw = tw.max(room.cx);
             {
                 let bsz = row_h * 6 / 5;
-                let p = RECT { left: margin + tw + row_h / 2, top: row_h, right: margin + tw + row_h / 2 + row_h * 6, bottom: row_h + bsz };
-                let r = RECT { left: p.right + row_h / 4, top: row_h, right: p.right + row_h / 4 + bsz, bottom: row_h + bsz };
+                let p = RECT { left: margin + tw + row_h / 2, top: bar_top, right: margin + tw + row_h / 2 + row_h * 6, bottom: bar_top + bsz };
+                let r = RECT { left: p.right + row_h / 4, top: bar_top, right: p.right + row_h / 4 + bsz, bottom: bar_top + bsz };
                 let bg = if self.hover == Hover::Refresh { 0x30_60B0 } else { 0x28_3C68 };
                 let pixels = refresh_icon(bsz, 0xFF_FFFF, bg);
                 let bmi = BITMAPINFO {
@@ -4090,12 +4108,14 @@ impl App {
                     bmiColors: [0],
                 };
                 StretchDIBits(dc, r.left, r.top, bsz, bsz, 0, 0, bsz, bsz, pixels.as_ptr().cast(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                draw_border(dc, &r, row_h, BORDER);
                 self.refresh_button = r;
                 // The Paths button: "Paths" and a down arrow, in red while something the
                 // games need is missing.
                 let fill = CreateSolidBrush(if self.hover == Hover::Paths || self.paths_open { rgb(0x30, 0x60, 0xB0) } else { rgb(0x28, 0x3C, 0x68) });
                 FillRect(dc, &p, fill);
                 DeleteObject(fill);
+                draw_border(dc, &p, row_h, BORDER);
                 SelectObject(dc, font);
                 let label: Vec<u16> = "Paths".encode_utf16().collect();
                 let mut sz = SIZE::default();
@@ -4131,6 +4151,9 @@ impl App {
             FillRect(dc, &window, if self.hover == Hover::Window { sel } else { button_bg });
             let controls = self.controls_button();
             FillRect(dc, &controls, if self.hover == Hover::Controls || self.controls_menu.is_some() { sel } else { button_bg });
+            for r in [&close, &help, &window, &controls] {
+                draw_border(dc, r, row_h, BORDER);
+            }
             draw_joystick_icon(dc, &controls, white);
             self.draw_profiles_button(dc);
             DeleteObject(red);
@@ -4204,11 +4227,8 @@ impl App {
                 let bw = row_h * 9;
                 let r = RECT { left: w - margin - bw, top: cy, right: w - margin, bottom: cy + row_h };
                 let searching = self.launcher.searching();
-                let edge = CreateSolidBrush(if searching { rgb(0xFF, 0xB0, 0x40) } else { rgb(0x30, 0x60, 0xB0) });
-                let fill = CreateSolidBrush(rgb(0x18, 0x22, 0x40));
-                FillRect(dc, &r, edge);
-                let inner = RECT { left: r.left + 2, top: r.top + 2, right: r.right - 2, bottom: r.bottom - 2 };
-                FillRect(dc, &inner, fill);
+                fill_colour(dc, &r, rgb(0x18, 0x22, 0x40));
+                draw_border(dc, &r, row_h, if searching { rgb(0xFF, 0xB0, 0x40) } else { BORDER });
                 let icon = row_h * 2 / 3;
                 let iy = cy + (row_h - icon) / 2;
                 blit_pixels(dc, r.left + row_h / 4, iy, icon, &search_icon(icon, 0x90_A0C0, 0x18_2240));
@@ -4243,8 +4263,6 @@ impl App {
                     self.search_clear = RECT::default();
                 }
                 self.search_box = r;
-                DeleteObject(edge);
-                DeleteObject(fill);
             }
 
             // A letter heading: its letter and a rule across; lit up under the mouse,
@@ -4294,15 +4312,7 @@ impl App {
                                 // Under the mouse: a faint bar with a blue edge, unlike the
                                 // selected game's solid one.
                                 FillRect(dc, &cell, heading_bg);
-                                let e = 2;
-                                for edge in [
-                                    RECT { left: cell.left, top: cell.top, right: cell.right, bottom: cell.top + e },
-                                    RECT { left: cell.left, top: cell.bottom - e, right: cell.right, bottom: cell.bottom },
-                                    RECT { left: cell.left, top: cell.top, right: cell.left + e, bottom: cell.bottom },
-                                    RECT { left: cell.right - e, top: cell.top, right: cell.right, bottom: cell.bottom },
-                                ] {
-                                    FillRect(dc, &edge, sel);
-                                }
+                                draw_border(dc, &cell, row_h, BORDER);
                             }
                             // The colour behind it.
                             let under = if i == self.launcher.selected {
@@ -4388,11 +4398,9 @@ impl App {
             {
                 let band_top = top + rows as i32 * row_h + row_h / 4;
                 let band = CreateSolidBrush(FOOTER_BG);
-                let rule = CreateSolidBrush(rgb(0x40, 0x78, 0xD0));
                 FillRect(dc, &RECT { left: 0, top: band_top, right: w, bottom: h }, band);
-                FillRect(dc, &RECT { left: 0, top: band_top, right: w, bottom: band_top + (row_h / 20).max(2) }, rule);
+                fill_colour(dc, &RECT { left: 0, top: band_top, right: w, bottom: band_top + border_width(row_h) }, BORDER);
                 DeleteObject(band);
-                DeleteObject(rule);
             }
             // The selected game's snapshot slots take the bottom right corner; the lines
             // on the left (status, title, key help) end short of them.
@@ -4482,7 +4490,7 @@ impl App {
                     }
                     let open = self.doc_panel.as_ref().is_some_and(|p| p.doc == doc);
                     let lit = self.hover == Hover::Doc(doc) || open;
-                    let pixels = doc_icon(icon, doc, 0x30_60B0, lit.then_some(0xFF_B040), FOOTER_PIXEL);
+                    let pixels = doc_icon(icon, doc, if lit { 0x30_60B0 } else { 0x28_3C68 }, border_width(row_h), FOOTER_PIXEL);
                     let r = RECT { left: x, top: cy - icon / 2, right: x + icon, bottom: cy - icon / 2 + icon };
                     blit_pixels(dc, r.left, r.top, icon, &pixels);
                     self.doc_buttons[k] = r;
@@ -4505,6 +4513,7 @@ impl App {
                 let fill = CreateSolidBrush(if self.hover == Hover::LoadGame { rgb(0x30, 0x60, 0xB0) } else { rgb(0x28, 0x3C, 0x68) });
                 FillRect(dc, &r, fill);
                 DeleteObject(fill);
+                draw_border(dc, &r, row_h, BORDER);
                 SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
                 let label = "Load";
                 let lv: Vec<u16> = label.encode_utf16().collect();
@@ -4524,7 +4533,7 @@ impl App {
                 self.draw_launch_slots(dc, boxes, row_h);
                 SelectObject(dc, font);
             }
-            self.draw_doc_panel(dc, row_h, margin, title_top);
+            self.draw_doc_panel(dc, margin);
             if self.paths_open {
                 // The Paths menu, open: a panel over the list with the folder buttons, each
                 // followed by the folder and what was found in it, and a bin to clear it.
@@ -4591,16 +4600,13 @@ impl App {
                     (FOLDER_LABELS[2], self.games_dir.as_deref(), Vec::new()),
                     (FOLDER_LABELS[3], self.floppies_dir.as_deref(), Vec::new()),
                 ];
-                let frame = CreateSolidBrush(rgb(0x30, 0x60, 0xB0));
-                let fill = CreateSolidBrush(rgb(0x18, 0x22, 0x40));
-                FillRect(dc, &panel, frame);
-                FillRect(dc, &RECT { left: panel.left + 2, top: panel.top + 2, right: panel.right - 2, bottom: panel.bottom - 2 }, fill);
-                DeleteObject(frame);
-                DeleteObject(fill);
+                fill_colour(dc, &panel, rgb(0x18, 0x22, 0x40));
+                draw_border(dc, &panel, row_h, BORDER);
                 for (i, (label, dir, items)) in folder_rows.into_iter().enumerate() {
                     let y = panel.top + row_h / 3 + i as i32 * row_h * FOLDER_STEP / 8;
                     let r = RECT { left: pl, top: y, right: pl + bw, bottom: y + row_h };
                     FillRect(dc, &r, if self.hover == Hover::Folder(i as u8) { sel } else { button });
+                    draw_border(dc, &r, row_h, BORDER);
                     SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
                     text(pl + (bw - width_of(label)) / 2, y + row_h / 8, label);
                     let x = pl + bw + row_h / 2;
@@ -4672,7 +4678,7 @@ impl App {
                 self.floppies_button = RECT::default();
             }
             if self.hover == Hover::Help {
-                // The about panel, below the question mark and right-aligned with the cross.
+                // The about panel, below the header and right-aligned with the cross.
                 SelectObject(dc, font);
                 let width_of = |s: &str| -> i32 {
                     let v: Vec<u16> = s.encode_utf16().collect();
@@ -4686,14 +4692,10 @@ impl App {
                 let line_h = row_h * 4 / 5;
                 let ph = ABOUT.len() as i32 * line_h + 2 * pad;
                 let right = self.close_button.right;
-                let ptop = self.help_button.bottom + row_h / 4;
+                let ptop = bar_h + row_h / 4;
                 let panel = RECT { left: (right - pw).max(0), top: ptop, right, bottom: ptop + ph };
-                let border = CreateSolidBrush(rgb(0xFF, 0xB0, 0x40));
-                let fill = CreateSolidBrush(rgb(0x18, 0x24, 0x44));
-                FillRect(dc, &panel, border);
-                FillRect(dc, &RECT { left: panel.left + 2, top: panel.top + 2, right: panel.right - 2, bottom: panel.bottom - 2 }, fill);
-                DeleteObject(border);
-                DeleteObject(fill);
+                fill_colour(dc, &panel, rgb(0x18, 0x24, 0x44));
+                draw_border(dc, &panel, row_h, BORDER);
                 SetTextColor(dc, rgb(0xE0, 0xE8, 0xF8));
                 for (i, l) in ABOUT.iter().enumerate() {
                     text(panel.left + pad, panel.top + pad + i as i32 * line_h, l);
@@ -4808,6 +4810,10 @@ impl App {
                 self.draw_volume(dc, back, true);
                 let controls = self.controls_button();
                 FillRect(dc, &controls, if self.hover == Hover::Controls || self.controls_menu.is_some() { lit } else { button_bg });
+                let row_h = self.layout().0;
+                for r in [&back, &window, &close, &controls] {
+                    draw_border(dc, r, row_h, BORDER);
+                }
                 draw_joystick_icon(dc, &controls, white);
                 self.draw_profiles_button(dc);
                 draw_back_arrow(dc, &back, white);
@@ -4835,12 +4841,16 @@ impl App {
                 let open = self.snap_menu.as_ref().map(|m| m.save);
                 FillRect(dc, &save, if self.hover == Hover::Save || open == Some(true) { lit } else { button_bg });
                 FillRect(dc, &load, if self.hover == Hover::Load || open == Some(false) { lit } else { button_bg });
+                for r in [&restart, &save, &load] {
+                    draw_border(dc, r, row_h, BORDER);
+                }
                 draw_snap_icon(dc, &save, true, white);
                 draw_snap_icon(dc, &load, false, white);
                 if let Some(b) = self.disk_button() {
                     let on = self.hover == Hover::DiskButton || self.disk_menu.is_some();
                     let under = if on { 0x30_60B0 } else { 0x28_3C68 };
                     FillRect(dc, &b, if on { lit } else { button_bg });
+                    draw_border(dc, &b, row_h, BORDER);
                     let isz = (b.right - b.left) * 3 / 4;
                     let (ix, iy) = (b.left + (b.right - b.left - isz) / 2, b.top + (b.bottom - b.top - isz) / 2);
                     blit_pixels(dc, ix, iy, isz, &floppy_icon(isz, under));
@@ -4890,8 +4900,8 @@ impl App {
     unsafe fn draw_pick(&self, dc: HDC) {
         let Some(p) = &self.pick else { return };
         let row_h = self.layout().0;
-        fill_colour(dc, &p.panel, rgb(0x30, 0x60, 0xB0));
-        fill_colour(dc, &RECT { left: p.panel.left + 2, top: p.panel.top + 2, right: p.panel.right - 2, bottom: p.panel.bottom - 2 }, rgb(0x18, 0x22, 0x40));
+        fill_colour(dc, &p.panel, rgb(0x18, 0x22, 0x40));
+        draw_border(dc, &p.panel, row_h, BORDER);
         let face = wide("Segoe UI");
         let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         let old_font = SelectObject(dc, font);
@@ -4953,9 +4963,10 @@ impl App {
         let open = self.pick.as_ref().is_some_and(|p| p.kind == pick::Kind::Profile);
         let lit = open || self.hover == Hover::Profiles;
         fill_colour(dc, &r, if lit { rgb(0x30, 0x60, 0xB0) } else { rgb(0x28, 0x3C, 0x68) });
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        // A thin line between the two.
-        fill_colour(dc, &RECT { left: r.left, top: r.top + h / 6, right: r.left + 1, bottom: r.bottom - h / 6 }, rgb(0x50, 0x68, 0x98));
+        let w = r.right - r.left;
+        // Its left line is the Controls button's right one.
+        let row_h = self.layout().0;
+        draw_border(dc, &RECT { left: r.left - border_width(row_h), ..r }, row_h, BORDER);
         let size = w / 2;
         draw_down_arrow(dc, r.left + (w - size) / 2, (r.top + r.bottom) / 2, size, rgb(0xFF, 0xFF, 0xFF));
     }
@@ -4969,10 +4980,9 @@ impl App {
         let (panel, rows) = self.disk_menu_layout();
         let pad = row_h / 3;
         let bg = CreateSolidBrush(rgb(0x18, 0x22, 0x40));
-        let frame = CreateSolidBrush(rgb(0x30, 0x60, 0xB0));
         let lit = CreateSolidBrush(rgb(0x28, 0x3C, 0x68));
-        FillRect(dc, &panel, frame);
-        FillRect(dc, &RECT { left: panel.left + 2, top: panel.top + 2, right: panel.right - 2, bottom: panel.bottom - 2 }, bg);
+        FillRect(dc, &panel, bg);
+        draw_border(dc, &panel, row_h, BORDER);
         let face = wide("Segoe UI");
         let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         let bold = CreateFontW(row_h * 3 / 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -5012,7 +5022,7 @@ impl App {
             }
         }
         SelectObject(dc, old_font);
-        for o in [bg, frame, lit, font, bold] {
+        for o in [bg, lit, font, bold] {
             DeleteObject(o);
         }
     }
@@ -5024,11 +5034,10 @@ impl App {
         let (panel, rows, tw, th) = self.snap_menu_layout();
         let pad = row_h / 3;
         let bg = CreateSolidBrush(rgb(0x18, 0x22, 0x40));
-        let frame = CreateSolidBrush(rgb(0x30, 0x60, 0xB0));
         let lit = CreateSolidBrush(rgb(0x28, 0x3C, 0x68));
         let empty = CreateSolidBrush(rgb(0x0C, 0x10, 0x1C));
-        FillRect(dc, &panel, frame);
-        FillRect(dc, &RECT { left: panel.left + 2, top: panel.top + 2, right: panel.right - 2, bottom: panel.bottom - 2 }, bg);
+        FillRect(dc, &panel, bg);
+        draw_border(dc, &panel, row_h, BORDER);
         let face = wide("Segoe UI");
         let font = CreateFontW(row_h * 3 / 4, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         let bold = CreateFontW(row_h * 3 / 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -5047,7 +5056,9 @@ impl App {
                 FillRect(dc, row, lit);
             }
             let (bx, by) = (row.left + pad / 2, row.top + pad / 4);
-            draw_thumb(dc, slot, RECT { left: bx, top: by, right: bx + tw, bottom: by + th }, empty);
+            let thumb = RECT { left: bx, top: by, right: bx + tw, bottom: by + th };
+            draw_thumb(dc, slot, thumb, empty);
+            draw_border(dc, &thumb, row_h, BORDER);
             if slot.is_some() {
                 draw_slot_delete(dc, self.menu_thumb(i), row_h, self.delete_confirm == Some((SlotPlace::Menu, i)), self.slot_delete_hover(SlotPlace::Menu, i));
             }
@@ -5060,7 +5071,7 @@ impl App {
             text(tx, by + th / 2, slot.map_or("Empty", |s| s.when.as_str()));
         }
         SelectObject(dc, old_font);
-        for o in [bg, frame, lit, empty, font, bold] {
+        for o in [bg, lit, empty, font, bold] {
             DeleteObject(o);
         }
     }
@@ -5128,6 +5139,7 @@ impl App {
                 FillRect(dc, &cell, lit);
             }
             draw_thumb(dc, slot, *b, empty);
+            draw_border(dc, b, row_h, BORDER);
             if slot.is_some() {
                 draw_slot_delete(dc, *b, row_h, self.delete_confirm == Some((SlotPlace::List, i)), self.slot_delete_hover(SlotPlace::List, i));
             }
@@ -5213,13 +5225,14 @@ impl App {
         let tl = pct_x - pad - track_w;
         let lx = tl - pad - lw;
         if panel {
-            let bg = CreateSolidBrush(rgb(0x18, 0x22, 0x40));
-            FillRect(dc, &RECT { left: lx - pad, top, right, bottom }, bg);
-            DeleteObject(bg);
+            let r = RECT { left: lx - pad, top, right, bottom };
+            fill_colour(dc, &r, rgb(0x18, 0x22, 0x40));
+            draw_border(dc, &r, row_h, BORDER);
         }
         SetTextColor(dc, rgb(0xC0, 0xC8, 0xE0));
         text(lx, ty - th / 2, label);
-        let track = CreateSolidBrush(rgb(0x20, 0x2C, 0x48));
+        // (Darker on the list's header, lighter than the panel in a game.)
+        let track = CreateSolidBrush(if panel { rgb(0x20, 0x2C, 0x48) } else { rgb(0x10, 0x18, 0x30) });
         let fill = CreateSolidBrush(rgb(0x30, 0x60, 0xB0));
         let knob = CreateSolidBrush(if self.dragging == Some(Drag::Volume) {
             rgb(0xFF, 0xB0, 0x40)
@@ -5242,7 +5255,7 @@ impl App {
         self.volume_track = RECT { left: tl, top, right: tl + track_w, bottom };
     }
 
-    /// The last message, for a moment: in the middle, a third of the way down the window
+    /// The last message, for a moment: in the middle, a fifth of the way down the window
     /// (clear of the buttons along the top).
     unsafe fn draw_toast(&mut self, dc: HDC, w: i32, h: i32) {
         if self.toast.as_ref().is_some_and(|t| now(self.qpc_freq) > t.1) {
@@ -5262,10 +5275,11 @@ impl App {
         let mut sz = SIZE::default();
         GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
         let pad = row_h / 2;
-        let top = h / 3 - (sz.cy + pad) / 2;
+        let top = h / 5 - (sz.cy + pad) / 2;
         let r = RECT { left: (w - sz.cx) / 2 - pad, top, right: (w + sz.cx) / 2 + pad, bottom: top + sz.cy + pad };
         let bg = CreateSolidBrush(rgb(0x28, 0x3C, 0x68));
         FillRect(dc, &r, bg);
+        draw_border(dc, &r, row_h, BORDER);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
         TextOutW(dc, r.left + pad, r.top + pad / 2, v.as_ptr(), v.len() as i32);
@@ -5824,10 +5838,10 @@ mod icon_preview {
         let mut x0 = 0;
         for s in sizes {
             let icon = match std::env::var("AMIGA_ICON_KIND").as_deref() {
-                Ok("readme") => super::doc_icon(s, super::Doc::ReadMe, 0x30_60B0, None, 0x10_1830),
-                Ok("readme_lit") => super::doc_icon(s, super::Doc::ReadMe, 0x30_60B0, Some(0xFF_B040), 0x10_1830),
-                Ok("manual") => super::doc_icon(s, super::Doc::Manual, 0x30_60B0, None, 0x10_1830),
-                Ok("manual_lit") => super::doc_icon(s, super::Doc::Manual, 0x30_60B0, Some(0xFF_B040), 0x10_1830),
+                Ok("readme") => super::doc_icon(s, super::Doc::ReadMe, 0x28_3C68, 2, 0x10_1830),
+                Ok("readme_lit") => super::doc_icon(s, super::Doc::ReadMe, 0x30_60B0, 2, 0x10_1830),
+                Ok("manual") => super::doc_icon(s, super::Doc::Manual, 0x28_3C68, 2, 0x10_1830),
+                Ok("manual_lit") => super::doc_icon(s, super::Doc::Manual, 0x30_60B0, 2, 0x10_1830),
                 Ok("search") => super::search_icon(s, 0x90_A0C0, 0x18_2240),
                 Ok("floppy") => super::floppy_icon(s, 0x10_1830),
                 Ok("bin") => super::bin_icon(s, 0x90_A0C0, 0x10_1830),

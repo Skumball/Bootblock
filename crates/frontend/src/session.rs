@@ -131,7 +131,7 @@ impl Session {
 
     /// Put floppy disk `i` in the drive (a person's swap: the drive is empty a moment).
     pub fn insert_disk(&mut self, i: usize) {
-        self.m.bus.floppy.insert(i);
+        self.m.bus.floppy.insert_by_hand(i);
     }
 
     /// A floppy disk has gone in since last asked (the game asked for it, or picked from

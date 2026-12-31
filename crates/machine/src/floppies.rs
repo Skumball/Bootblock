@@ -160,6 +160,72 @@ pub fn wanted_disk(text: &str, disks: &[Disk]) -> Option<usize> {
     })
 }
 
+/// The paths of the files on each disk, in lower case ("c/assign"; none for a disk that
+/// isn't AmigaDOS's).
+pub fn file_lists(disks: &[Disk]) -> Vec<Vec<String>> {
+    fn walk(nodes: &[storage::Node], dir: &str, out: &mut Vec<String>) {
+        for n in nodes {
+            let path = format!("{dir}{}", n.name().to_lowercase());
+            match n {
+                storage::Node::File { .. } => out.push(path),
+                storage::Node::Dir { children, .. } => walk(children, &format!("{path}/"), out),
+            }
+        }
+    }
+    disks
+        .iter()
+        .map(|d| {
+            let mut out = Vec::new();
+            if let Ok((_, nodes)) = storage::ffs::read_adf(&d.data) {
+                walk(&nodes, "", &mut out);
+            }
+            out
+        })
+        .collect()
+}
+
+/// Which disk a file is needed from, when its path has no disk's name in it: "Game" (in
+/// the current drawer, or a command), "LIBS:x.library" or ":s/startup-sequence". `now` is
+/// the disk in, `before` the one the system was using until a person swapped them. None
+/// if there's no telling, or the path names something else (a volume, DF0:, RAM:).
+pub fn disk_needed(path: &str, lists: &[Vec<String>], now: usize, before: Option<usize>) -> Option<usize> {
+    let path = path.to_lowercase();
+    let (volume, file) = path.split_once(':').map_or((None, &path[..]), |(v, f)| (Some(v), f));
+    let file = file.trim_matches('/');
+    if file.is_empty() {
+        return None;
+    }
+    let has = |i: usize, f: &str| lists.get(i).is_some_and(|l| l.iter().any(|x| x == f));
+    // Commands, libraries and so on come from the drawers of the disk the system started
+    // from (C:, LIBS: point there), whichever other disk has them too.
+    let (own, system) = match volume {
+        None => (None, format!("c/{file}")),
+        Some("" | "sys") => (Some(file), String::new()),
+        Some(v @ ("c" | "s" | "l" | "libs" | "devs" | "fonts")) => (None, format!("{v}/{file}")),
+        Some(_) => return None,
+    };
+    let direct = |i: usize| match own {
+        Some(f) => has(i, f),
+        None if volume.is_none() => lists.get(i).is_some_and(|l| l.iter().any(|x| *x != system && x.strip_suffix(file).is_some_and(|d| d.is_empty() || d.ends_with('/')))),
+        None => false,
+    };
+    // In the disk's top drawer it is surely meant; deeper down only if it's no command.
+    if matches!(volume, None | Some("" | "sys")) && has(now, file) {
+        return Some(now);
+    }
+    if let Some(b) = before.filter(|&b| has(b, &system)) {
+        return Some(b);
+    }
+    if direct(now) {
+        return Some(now);
+    }
+    let mut on = (0..lists.len()).filter(|&i| direct(i) || has(i, &system));
+    match (on.next(), on.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +236,27 @@ mod tests {
         assert_eq!(disk_number("e702c6c8-Captive_II_-_Liberation_1992Mindscapecr_DLMaDisk_1_of_5.zip"), Some(1));
         assert_eq!(disk_number("Game (Disk2).adf"), Some(2));
         assert_eq!(disk_number("Game.adf"), None);
+    }
+
+    #[test]
+    fn files_tell_which_disk() {
+        let list = |f: &[&str]| f.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let lists = [list(&["c/game", "s/startup-sequence", "intro"]), list(&["c/game", "data/level1", "map"]), list(&["data/level1", "map", "end", "hd/game"])];
+        let needed = |p, now| disk_needed(p, &lists, now, Some(0));
+        // A command comes from the disk started from, though another has it too.
+        assert_eq!(needed("Game", 1), Some(0));
+        assert_eq!(needed("Game", 2), Some(0));
+        assert_eq!(needed("C:game", 1), Some(0));
+        assert_eq!(needed(":S/Startup-Sequence", 2), Some(0));
+        // A file on the disk put in stays with it.
+        assert_eq!(needed("level1", 1), Some(1));
+        assert_eq!(needed(":map", 2), Some(2));
+        // One on just one other disk is needed from that; on several, there's no telling.
+        assert_eq!(needed("end", 1), Some(2));
+        assert_eq!(needed("map", 0), None);
+        for p in ["nothing", "DF0:game", "RAM:game", "C:", ""] {
+            assert_eq!(needed(p, 1), None, "{p}");
+        }
     }
 
     #[test]
