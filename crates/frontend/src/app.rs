@@ -465,8 +465,8 @@ struct App {
     continue_button: RECT,
     /// The cross joined to its right, which deletes the place.
     continue_cross: RECT,
-    /// When the running game was started.
-    started: f64,
+    /// The running game has shown (or played) something: its start-up is over.
+    begun: bool,
     /// In a game with the mouse let go: the speed buttons, top left.
     game_speed_buttons: [RECT; 3],
     /// In a game with the mouse let go, beside them: Pause and Fast-forward.
@@ -633,7 +633,10 @@ struct MenuLayout {
 /// it was last drawn (its panel, its scroll bar, and how many lines fit).
 struct DocPanel {
     doc: Doc,
+    /// The document's own lines, and wrapped as shown, to `cols` characters.
+    text: Vec<String>,
     lines: Vec<String>,
+    cols: usize,
     first: usize,
     rect: RECT,
     track: RECT,
@@ -1632,6 +1635,24 @@ const FOLDER_LABELS: [&str; 4] = ["ROM\u{2026}", "WHDLoad\u{2026}", "WHDLoad gam
 /// Spacing of the folder buttons in the Paths menu, in eighths of a row.
 const FOLDER_STEP: i32 = 9;
 
+/// The space either side of the list, its header and its footer, in a window `w` wide: a
+/// twelfth of it, or less where the rows at the top need the room (a screen less wide for
+/// its height than 16:9), though never so little that it looks cramped.
+fn side_margin(w: i32, row_h: i32) -> i32 {
+    let most = w / 12;
+    let needed = row_h * 73 / 2;
+    ((w - needed) / 2).clamp((row_h * 3 / 2).min(most), most)
+}
+
+/// The header's volume slider, for `room` between the Refresh button and the percentage:
+/// how long it is, and whether its label (`label` wide with the gap after it) is shown. Where
+/// the room is short the slider shortens, then the label goes, then (None) all of it.
+fn volume_fit(room: i32, row_h: i32, label: i32) -> Option<(i32, bool)> {
+    let labelled = room >= label + row_h * 3;
+    let track = (row_h * 5).min(if labelled { room - label } else { room });
+    (track >= row_h).then_some((track, labelled))
+}
+
 /// The header, a bar across the window with the title and its buttons: its height, and
 /// where they start, in the middle of it.
 fn header_bar(row_h: i32) -> (i32, i32) {
@@ -1719,7 +1740,7 @@ impl App {
         let (w, _) = client_size(self.hwnd);
         let row_h = self.layout().0;
         let bsz = row_h * 6 / 5;
-        let (margin, by0) = if self.session.is_some() { game_corner(row_h) } else { (w / 12, header_bar(row_h).1) };
+        let (margin, by0) = if self.session.is_some() { game_corner(row_h) } else { (side_margin(w, row_h), header_bar(row_h).1) };
         let gap = row_h / 3;
         let close = RECT { left: w - margin - bsz, top: by0, right: w - margin, bottom: by0 + bsz };
         let window = RECT { left: close.left - bsz - gap, top: by0, right: close.left - gap, bottom: by0 + bsz };
@@ -1971,7 +1992,7 @@ impl App {
     fn scroll_track(&self) -> (i32, i32, i32, i32) {
         let (w, _) = client_size(self.hwnd);
         let (row_h, top, rows) = self.layout();
-        let margin = w / 12;
+        let margin = side_margin(w, row_h);
         let left = w - margin + row_h / 2;
         (left, left + (row_h / 3).max(6), top, rows as i32 * row_h)
     }
@@ -1981,7 +2002,7 @@ impl App {
     fn grid(&self) -> (i32, i32, i32) {
         let (w, _) = client_size(self.hwnd);
         let (row_h, _, _) = self.layout();
-        let margin = w / 12;
+        let margin = side_margin(w, row_h);
         let left = margin + row_h / 2;
         let right = w - margin;
         (left, right, ((right - left) * 4 / 17).max(1))
@@ -2010,7 +2031,7 @@ impl App {
     fn over_heading_x(&self, x: i32) -> bool {
         let (w, _) = client_size(self.hwnd);
         let (row_h, _, _) = self.layout();
-        let margin = w / 12;
+        let margin = side_margin(w, row_h);
         x >= margin - row_h / 4 && x < w - margin
     }
 
@@ -2075,7 +2096,7 @@ impl App {
     fn shelf_menu(&mut self, x: i32, line: usize, current: char) {
         let window = client_size(self.hwnd);
         let (row_h, top, _) = self.layout();
-        let x = (x - row_h).max(window.0 / 12);
+        let x = (x - row_h).max(side_margin(window.0, row_h));
         let y = top + (line as i32 + 1) * row_h;
         self.open_pick(Pick::letters(&self.launcher.shelves(), current, x, y, row_h, window));
     }
@@ -2895,7 +2916,7 @@ impl App {
                 s.set_speed(self.cfg.speed);
                 s.controls = self.cfg.controls.clone();
                 self.session = Some(s);
-                self.started = now(self.qpc_freq);
+                self.begun = false;
                 self.play = Play::Normal;
                 self.fast_tail.clear();
                 self.xinput.players.settle();
@@ -2987,20 +3008,16 @@ impl App {
 
     /// Save where the running game is, for its Continue button (if that's allowed).
     fn keep_place(&mut self) -> Result<(), String> {
-        /// A game started afresh takes the place of an earlier one left only after this many
-        /// seconds: a look at its intro doesn't lose it.
-        const SETTLED: f64 = 60.0;
         if !self.cfg.allow_continue {
             return Ok(());
         }
-        let played = now(self.qpc_freq) - self.started;
-        let warp = self.warp;
+        let begun = self.begun;
         let Some(s) = self.session.as_mut() else { return Ok(()) };
-        let path = snapshots::place_path(&snapshots::game_dir(&self.exe_dir, &s.game));
-        // (Warping, it is still starting: nothing has been seen of it.)
-        if !s.restored && played < SETTLED && (warp || path.exists()) {
+        // Still starting, nothing has been seen of it: there's no place to go back to.
+        if !begun && !s.restored {
             return Ok(());
         }
+        let path = snapshots::place_path(&snapshots::game_dir(&self.exe_dir, &s.game));
         let (tw, th, thumb) = snapshots::thumbnail(s.framebuffer(), machine::SCREEN_W, self.view.current, 480, 360);
         let info = SlotInfo { when: local_time_label(), thumb_w: tw, thumb_h: th, thumb };
         let state = s.snapshot();
@@ -3925,7 +3942,7 @@ impl App {
     /// width, centred.
     fn paths_panel(&self, w: i32) -> RECT {
         let row_h = self.layout().0;
-        let margin = w / 12;
+        let margin = side_margin(w, row_h);
         let top = header_bar(row_h).0 + row_h / 4;
         let rows = row_h * (3 * FOLDER_STEP + 8) / 8;
         let half = (w - 2 * margin + 2 * (row_h / 3)) * 3 / 8;
@@ -4009,8 +4026,8 @@ impl App {
     }
 
     /// The open ReadMe or Manual: a panel over the list and nothing else, from the list's
-    /// bottom up (all of it, for a long one), with a point down to its button, as wide as
-    /// its longest line allows.
+    /// bottom up (all of it, for a long one), with a point down to its button. At most half
+    /// the window wide, its text wrapped to fit.
     unsafe fn draw_doc_panel(&mut self, dc: HDC, margin: i32) {
         let (w, _) = client_size(self.hwnd);
         let (row_h, list_top, rows) = self.layout();
@@ -4024,7 +4041,9 @@ impl App {
         let hover_bar = self.hover == Hover::DocScroll;
         let Some(panel) = self.doc_panel.as_mut() else { return };
         let mono_face = wide("Consolas");
-        let mono = CreateFontW(row_h * 5 / 8, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 49, mono_face.as_ptr());
+        let mono_font = |h: i32| CreateFontW(h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 49, mono_face.as_ptr());
+        let mut mono_h = row_h * 5 / 8;
+        let mut mono = mono_font(mono_h);
         let face = wide("Segoe UI");
         let head = CreateFontW(row_h * 3 / 4, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         let small = CreateFontW(row_h * 5 / 8, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -4032,9 +4051,30 @@ impl App {
         let mut sz = SIZE::default();
         let m: Vec<u16> = "M".encode_utf16().collect();
         GetTextExtentPoint32W(dc, m.as_ptr(), 1, &mut sz);
-        let (cw, line_h) = (sz.cx.max(1), sz.cy.max(1) * 11 / 10);
         let pad = row_h / 2;
         let bar = (row_h / 4).max(5);
+        // The widest it gets, and how much text fits across that (beside a scroll bar).
+        let widest = (w / 2).min(w - 2 * margin);
+        let across = widest - 2 * pad - bar - pad / 2;
+        // Many were laid out for an Amiga screen's 80 columns, drawings and all: a slightly
+        // smaller font if that gets them in.
+        while across / sz.cx.max(1) < 80 && mono_h > row_h * 9 / 16 {
+            mono_h -= 1;
+            let smaller = mono_font(mono_h);
+            SelectObject(dc, smaller);
+            DeleteObject(mono);
+            mono = smaller;
+            GetTextExtentPoint32W(dc, m.as_ptr(), 1, &mut sz);
+        }
+        let (cw, line_h) = (sz.cx.max(1), sz.cy.max(1) * 11 / 10);
+        let cols = (across / cw).max(1) as usize;
+        if cols != panel.cols {
+            // (In a window of another size, about the same place in it stays in view.)
+            let at = panel.first as f64 / panel.lines.len().max(1) as f64;
+            panel.lines = docs::wrap(&panel.text, cols);
+            panel.first = (at * panel.lines.len() as f64).round() as usize;
+            panel.cols = cols;
+        }
         let longest = panel.lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as i32;
         let head_h = row_h;
         // (The border goes outside these.)
@@ -4046,7 +4086,7 @@ impl App {
         panel.shown = shown;
         panel.scroll(0);
         let scrolls = panel.lines.len() > shown;
-        let pw = (longest * cw + 2 * pad + if scrolls { bar + pad / 2 } else { 0 }).max(row_h * 16).min(w - 2 * margin);
+        let pw = (longest * cw + 2 * pad + if scrolls { bar + pad / 2 } else { 0 }).max(row_h * 16).min(widest);
         // (A long one takes the whole list, not just what its whole lines fill.)
         let ph = if scrolls { bottom - top_limit } else { head_h + shown as i32 * line_h + 2 * pad };
         // Under its button where it fits, else as far left as it must go.
@@ -4083,7 +4123,7 @@ impl App {
             let hint = format!("Lines {}\u{2013}{} of {}  \u{2022}  Scroll: mouse wheel", panel.first + 1, panel.first + shown, panel.lines.len());
             draw(rect.right - pad - width(&hint), rect.top + pad * 2 / 3 + row_h / 16, &hint, &rect);
         }
-        // The text, cut at the panel's edge.
+        // The text.
         SelectObject(dc, mono);
         SetTextColor(dc, rgb(0xE0, 0xE8, 0xF8));
         let text_top = rect.top + pad + head_h;
@@ -4129,7 +4169,7 @@ impl App {
         } else {
             let k = if doc == Doc::ReadMe { 0 } else { 1 };
             let path = self.doc_files.as_ref().and_then(|(_, f)| f[k].clone());
-            self.doc_panel = path.map(|p| DocPanel { doc, lines: docs::load(&p, doc), first: 0, rect: RECT::default(), track: RECT::default(), thumb: RECT::default(), shown: 1 });
+            self.doc_panel = path.map(|p| DocPanel { doc, text: docs::load(&p, doc), lines: Vec::new(), cols: 0, first: 0, rect: RECT::default(), track: RECT::default(), thumb: RECT::default(), shown: 1 });
         }
         self.redraw = true;
     }
@@ -4175,7 +4215,7 @@ impl App {
                 GetTextExtentPoint32W(dc, v.as_ptr(), v.len() as i32, &mut sz);
                 sz.cx
             };
-            let margin = w / 12;
+            let margin = side_margin(w, row_h);
             SetTextColor(dc, rgb(0xFF, 0xFF, 0xFF));
             let all = self.launcher.all.len();
             // (Out of a search the favourites are listed twice.)
@@ -4197,7 +4237,7 @@ impl App {
             let tw = tw.max(room.cx);
             {
                 let bsz = row_h * 6 / 5;
-                let p = RECT { left: margin + tw + row_h / 2, top: bar_top, right: margin + tw + row_h / 2 + row_h * 6, bottom: bar_top + bsz };
+                let p = RECT { left: margin + tw + row_h / 2, top: bar_top, right: margin + tw + row_h / 2 + row_h * 3, bottom: bar_top + bsz };
                 let r = RECT { left: p.right + row_h / 4, top: bar_top, right: p.right + row_h / 4 + bsz, bottom: bar_top + bsz };
                 let bg = if self.hover == Hover::Refresh { 0x30_60B0 } else { 0x28_3C68 };
                 let pixels = refresh_icon(bsz, 0xFF_FFFF, bg);
@@ -5243,7 +5283,7 @@ impl App {
     fn launch_slot_boxes(&self) -> Option<[RECT; SLOTS]> {
         let (w, h) = client_size(self.hwnd);
         let (row_h, top, rows) = self.layout();
-        let margin = w / 12;
+        let margin = side_margin(w, row_h);
         let pad = row_h / 4;
         let line = row_h * 3 / 4;
         let bottom = h - row_h / 4;
@@ -5450,9 +5490,19 @@ impl App {
         let (top, bottom) = (beside.top, beside.bottom);
         let ty = (top + bottom) / 2;
         let pad = row_h / 3;
-        let track_w = row_h * 5;
         let right = beside.left - row_h / 2;
         let pct_x = right - pad - pw;
+        let fit = if panel {
+            Some((row_h * 5, true))
+        } else {
+            volume_fit(pct_x - pad - (self.refresh_button.right + pad), row_h, lw + pad)
+        };
+        let Some((track_w, labelled)) = fit else {
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            self.volume_track = RECT::default();
+            return;
+        };
         let tl = pct_x - pad - track_w;
         let lx = tl - pad - lw;
         if panel {
@@ -5461,7 +5511,9 @@ impl App {
             draw_border(dc, &r, row_h, BORDER);
         }
         SetTextColor(dc, rgb(0xC0, 0xC8, 0xE0));
-        text(lx, ty - th / 2, label);
+        if labelled {
+            text(lx, ty - th / 2, label);
+        }
         // (Darker on the list's header, lighter than the panel in a game.)
         let track = CreateSolidBrush(if panel { rgb(0x20, 0x2C, 0x48) } else { rgb(0x10, 0x18, 0x30) });
         let fill = CreateSolidBrush(rgb(0x30, 0x60, 0xB0));
@@ -5567,6 +5619,7 @@ impl App {
             let quiet = blank && crate::pacing::is_silent(&self.audio_buf[from..]);
             self.quiet_frames = if quiet { self.quiet_frames.saturating_add(1) } else { 0 };
             self.warp = self.quiet_frames >= crate::pacing::QUIET_TO_WARP && !s.finished();
+            self.begun |= !self.warp;
             if (!self.warp && ran >= want) || now(self.qpc_freq) - t0 > 0.015 {
                 break;
             }
@@ -5862,7 +5915,7 @@ pub fn run() {
         load_button: RECT::default(),
         continue_button: RECT::default(),
         continue_cross: RECT::default(),
-        started: 0.0,
+        begun: false,
 
         game_speed_buttons: [RECT::default(); 3],
         play_buttons: [RECT::default(); 2],
@@ -5996,13 +6049,42 @@ fn smooth_refresh() -> Option<u32> {
 mod window_tests {
     use super::*;
 
+    /// On every shape of screen from 5:4 to 32:9, of any size, the header's left and right
+    /// halves keep apart with the volume between them, and the sides are never cramped.
+    #[test]
+    fn header_fits_any_shape() {
+        for h in [600, 768, 1080, 1440, 2160] {
+            for w in (h * 5 / 4..=h * 32 / 9).step_by(7) {
+                let row_h = (h / 26).max(16);
+                let margin = super::side_margin(w, row_h);
+                assert!(margin >= row_h * 3 / 2 && margin <= w / 12, "{w}x{h}: {margin}");
+                let (bsz, gap) = (row_h * 6 / 5, row_h / 3);
+                // The title at its widest, Paths and Refresh; and the buttons at the right,
+                // with the percentage before them.
+                let left = margin + row_h * 13 + row_h / 2 + row_h * 3 + row_h / 4 + bsz;
+                let help = w - margin - 2 * bsz - 3 * gap - bsz - row_h * 2 / 3 - bsz;
+                let pct = help - row_h / 2 - gap - row_h * 7 / 4;
+                let fit = super::volume_fit(pct - gap - (left + gap), row_h, row_h * 19 / 10 + gap);
+                let (track, labelled) = fit.unwrap_or_else(|| panic!("{w}x{h}: no volume"));
+                let label = if labelled { row_h * 19 / 10 + gap } else { 0 };
+                assert!(pct - gap - track - label >= left + gap, "{w}x{h}");
+                if w * 10 >= h * 15 {
+                    assert!(labelled && track == row_h * 5, "{w}x{h}: {track} {labelled}");
+                }
+            }
+        }
+        // 16:9 is as it always was.
+        assert_eq!(super::side_margin(1920, 1080 / 26), 160);
+        assert_eq!(super::side_margin(3840, 2160 / 26), 320);
+    }
+
     /// The row under the header fits the screen's shape: all of it full size on a wide one.
     #[test]
     fn options_row_fits() {
         let row_h = 1080 / 26;
         let boxes = row_h * 27 / 2;
-        for (w, search, speeds) in [(2560, 9, 11), (1920, 9, 11), (1728, 6, 11), (1620, 5, 10), (1440, 5, 8)] {
-            let room = w - 2 * (w / 12);
+        for (w, search, speeds) in [(2560, 9, 11), (1920, 9, 11), (1728, 8, 11), (1620, 8, 11), (1440, 5, 11)] {
+            let room = w - 2 * super::side_margin(w, row_h);
             let (gap, search_w) = super::options_row(room, row_h, boxes);
             assert!(search_w >= row_h * search, "{w}: search {search_w}");
             assert!(room - search_w - 3 * gap - boxes >= row_h * speeds, "{w}: speeds {}", room - search_w - 3 * gap - boxes);
